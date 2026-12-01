@@ -23,6 +23,8 @@ data/moon-processed/*.png
 data/moon-processed/manifest.json
 data/moon-chosen/*
 !data/moon-chosen/.gitkeep
+output/*
+!output/.gitkeep
 
 # OS & Editor
 .DS_Store

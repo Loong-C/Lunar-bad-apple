@@ -13,8 +13,10 @@ Lunar-bad-apple/
 ├── prepare.py                    # Bad Apple!! 视频分帧、降采样与二值化脚本
 ├── preprocess.py                 # 月表彩色图与高程图的多尺度金字塔 + 多分位数二值化脚本
 ├── match.py                      # GPU 加速多尺度月表匹配脚本（保留原图回切元数据）
+├── render.py                     # 根据 matches.json 回切真实月表并合成带音轨视频脚本
 ├── README.md
 ├── .gitignore
+├── output/                       # 渲染输出的视频文件（.gitignore 忽略大体积 MP4）
 └── data/
     ├── bad-apple.mp4             # Bad Apple!! 原始视频 (512×384, 30 fps, 6573 帧)
     ├── bad-apple-img/            # 降采样并二值化后的逐帧 PNG (00001.png ~ 06573.png)
@@ -143,6 +145,21 @@ python match.py --frame 01000.png --angle-step 15 --topk 32 --real-tone raw
 - `threshold`, `threshold_unit`：命中图对应的精确二值化阈值（灰度值或高程 km），供后期纹理保留对比度增强使用
 - `binary_map`, `map_kind`, `scale`, `quantile`, `cx`, `cy`, `error`, `accuracy`
 
+### 5. 回切真实月表并合成带音轨视频 (`render.py`)
+
+读取 `data/moon-chosen/matches.json`，直接从原始 NASA 8K 彩色图与高程图无黑边旋转回切每一帧，应用阈值对比度增强，并通过 `ffmpeg`（自动使用系统 `ffmpeg` 或 `imageio_ffmpeg` 内置版本）压制 H.264 MP4 并按帧区间精准对齐 `data/bad-apple.mp4` 原片音轨：
+
+```bash
+# 渲染全屏真实月表版（可加 --hud 叠加实时月球经纬度与准确率信息条）
+python render.py --output output/lunar_bad_apple.mp4 --hud
+
+# 渲染三联对比版（原片 | 二值匹配 | 真实月表），支持 --start / --end 指定片段
+python render.py --start 1150 --end 1269 --layout compare --output output/pilot_compare.mp4
+
+# 渲染动态色调对比版（原片 | RAW 真实月表 | 阈值增强真实月表）
+python render.py --start 1150 --end 1269 --layout compare-tone --output output/pilot_tone.mp4
+```
+
 ---
 
 ## 项目进度
@@ -151,5 +168,6 @@ python match.py --frame 01000.png --angle-step 15 --topk 32 --real-tone raw
 - [x] 下载 NASA CGI Moon Kit `lroc_color_poles_8k.tif` 与高程图 `ldem_16.tif` 至 `data/moon/`
 - [x] 编写 `prepare.py`，生成降采样二值化帧至 `data/bad-apple-img/`
 - [x] 编写 `preprocess.py`，构建五级多尺度金字塔并多分位数二值化输出至 `data/moon-processed/{color,ldem}/s*/`
-- [x] 编写 `match.py`，实现 GPU 两阶段多尺度匹配（支持任意角度旋转、镜像与零成本反色）并保存回切真实月表所需的 `matches.json` 元数据
-- [ ] 运行全片 6,573 帧匹配并回切真实月表图像，合成月球表面版 Bad Apple!! 视频并对齐音轨
+- [x] 编写 `match.py`，实现 GPU 两阶段多尺度匹配（任意角度旋转、镜像、反色、断点续跑与阈值记录）
+- [x] 编写 `render.py` 并完成 120 帧（`1150~1269`）带音轨样片试行渲染
+- [ ] 运行全片 6,573 帧匹配并渲染完整版月球表面 Bad Apple!! 视频
