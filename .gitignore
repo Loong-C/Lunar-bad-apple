@@ -15,6 +15,11 @@ data/bad-apple-img/*
 !data/bad-apple-img/.gitkeep
 data/moon/*
 !data/moon/.gitkeep
+data/moon-processed/color/*
+!data/moon-processed/color/.gitkeep
+data/moon-processed/ldem/*
+!data/moon-processed/ldem/.gitkeep
+data/moon-processed/*.png
 data/moon-chosen/*
 !data/moon-chosen/.gitkeep
 

@@ -11,6 +11,7 @@
 ```text
 Lunar-bad-apple/
 ├── prepare.py                    # Bad Apple!! 视频分帧、降采样与二值化脚本
+├── preprocess.py                 # 月表彩色图与高程图的多分位数全分辨率二值化脚本
 ├── README.md
 ├── .gitignore
 └── data/
@@ -19,6 +20,9 @@ Lunar-bad-apple/
     ├── moon/
     │   ├── lroc_color_poles_8k.tif  # NASA CGI Moon Kit 8K 月表彩色纹理图 (8192×4096)
     │   └── ldem_16.tif              # NASA CGI Moon Kit LOLA 月表高程图 (5760×2880, float32 km)
+    ├── moon-processed/           # 多分位数二值化后的全分辨率月表图（不降采样）
+    │   ├── color/                # lroc_color_poles_8k_q05.png ~ q95.png (8192×4096)
+    │   └── ldem/                 # ldem_16_q05.png ~ q95.png (5760×2880)
     └── moon-chosen/              # [后续阶段] 存放逐帧匹配选出的最像的月球表面图像
 ```
 
@@ -92,6 +96,20 @@ python prepare.py \
 python prepare.py --fps 15
 ```
 
+### 3. 月表图多分位数二值化 (`preprocess.py`)
+
+在不降采样的前提下，分别以多个分位数（默认 `5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 95`）作为阈值对 `lroc_color_poles_8k.tif`（8192×4096）和 `ldem_16.tif`（5760×2880）进行二值化，保留不同明暗比例下的月海、高地与环形山纹理，分类保存至 `data/moon-processed/color/` 和 `data/moon-processed/ldem/`：
+
+```bash
+python preprocess.py
+```
+
+支持通过 `--quantiles` 自定义分位数列表：
+
+```bash
+python preprocess.py --quantiles 10 20 30 40 50 60 70 80 90
+```
+
 ---
 
 ## 项目进度
@@ -99,5 +117,6 @@ python prepare.py --fps 15
 - [x] 下载 Bad Apple!! 原始视频至 `data/`
 - [x] 下载 NASA CGI Moon Kit `lroc_color_poles_8k.tif` 与高程图 `ldem_16.tif` 至 `data/moon/`
 - [x] 编写 `prepare.py`，生成降采样二值化帧至 `data/bad-apple-img/`
+- [x] 编写 `preprocess.py`，以多分位数全分辨率二值化月表图并分类输出至 `data/moon-processed/`
 - [ ] 从月球表面地图中逐帧检索最相似区域并输出至 `data/moon-chosen/`
 - [ ] 合成月球表面版 Bad Apple!! 视频并对齐音轨
