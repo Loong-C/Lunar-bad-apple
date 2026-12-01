@@ -11,7 +11,8 @@
 ```text
 Lunar-bad-apple/
 ├── prepare.py                    # Bad Apple!! 视频分帧、降采样与二值化脚本
-├── preprocess.py                 # 月表彩色图与高程图的多分位数全分辨率二值化脚本
+├── preprocess.py                 # 月表彩色图与高程图的多尺度金字塔 + 多分位数二值化脚本
+├── match.py                      # GPU 加速多尺度月表匹配脚本（保留原图回切元数据）
 ├── README.md
 ├── .gitignore
 └── data/
@@ -20,10 +21,12 @@ Lunar-bad-apple/
     ├── moon/
     │   ├── lroc_color_poles_8k.tif  # NASA CGI Moon Kit 8K 月表彩色纹理图 (8192×4096)
     │   └── ldem_16.tif              # NASA CGI Moon Kit LOLA 月表高程图 (5760×2880, float32 km)
-    ├── moon-processed/           # 多分位数二值化后的全分辨率月表图（不降采样）
-    │   ├── color/                # lroc_color_poles_8k_q05.png ~ q95.png (8192×4096)
-    │   └── ldem/                 # ldem_16_q05.png ~ q95.png (5760×2880)
-    └── moon-chosen/              # [后续阶段] 存放逐帧匹配选出的最像的月球表面图像
+    ├── moon-processed/           # 五级多尺度金字塔 × 11 档分位数二值化月表图（共 110 张）
+    │   ├── color/
+    │   │   └── s1/ s2/ s4/ s8/ s16/ # 8192×4096 ~ 512×256
+    │   └── ldem/
+    │       └── s1/ s2/ s4/ s8/ s16/ # 5760×2880 ~ 360×180
+    └── moon-chosen/              # 逐帧最优匹配结果、回切元数据 (matches.json) 及可选真实月表切片
 ```
 
 > 注：原始视频、8K 月表 TIFF 以及数千张帧图像体积较大，已在 `.gitignore` 中排除，仓库通过 `.gitkeep` 保留目录结构，可按下方说明快速获取与复现。
@@ -57,9 +60,12 @@ Lunar-bad-apple/
 - Python 3.10+
 - `opencv-python`
 - `numpy`
+- `torch`（建议 CUDA 版本以启用 GPU 加速）
+- `tqdm`
+- `matplotlib` / `Pillow`（仅预览对比图与读取 TIFF 头信息时需要）
 
 ```bash
-pip install opencv-python numpy
+pip install opencv-python numpy torch tqdm matplotlib pillow
 ```
 
 ### 2. 生成降采样二值化帧 (`prepare.py`)
@@ -96,19 +102,39 @@ python prepare.py \
 python prepare.py --fps 15
 ```
 
-### 3. 月表图多分位数二值化 (`preprocess.py`)
+### 3. 构建多尺度金字塔与多分位数二值化 (`preprocess.py`)
 
-在不降采样的前提下，分别以多个分位数（默认 `5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 95`）作为阈值对 `lroc_color_poles_8k.tif`（8192×4096）和 `ldem_16.tif`（5760×2880）进行二值化，保留不同明暗比例下的月海、高地与环形山纹理，分类保存至 `data/moon-processed/color/` 和 `data/moon-processed/ldem/`：
+对 `lroc_color_poles_8k.tif`（8192×4096）和 `ldem_16.tif`（5760×2880）构建五级精确整除金字塔 `s1 / s2 / s4 / s8 / s16`（其中 `s1` 为原分辨率不降采样），并对每一尺度分别以 11 档分位数（`5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 95`）作为阈值二值化，分类保存至 `data/moon-processed/{color,ldem}/s{scale}/`（共 110 张，约 25.3 MiB）：
 
 ```bash
 python preprocess.py
 ```
 
-支持通过 `--quantiles` 自定义分位数列表：
+支持通过 `--scales` 与 `--quantiles` 自定义尺度与分位数列表：
 
 ```bash
-python preprocess.py --quantiles 10 20 30 40 50 60 70 80 90
+python preprocess.py --scales 1 2 4 8 16 --quantiles 5 10 20 30 40 50 60 70 80 90 95
 ```
+
+### 4. GPU 多尺度逐帧匹配与原数据记录 (`match.py`)
+
+利用 PyTorch CUDA 批量 2D FFT 互相关 + 积分图窗口和（含同尺度帧频谱 `F_B` 复用、显存分块、帧去重、纯黑/纯白帧短路、精确下界剪枝，以及无 GPU 时自动回退 CPU），在多尺度月表金字塔中搜索每帧误差最小的窗口，并将回切原始月表所需的完整元数据写入 `data/moon-chosen/matches.json`：
+
+```bash
+# 单帧调试（精确 GPU 搜索，并顺便导出真实月表切片）
+python match.py --frame 01000.png --save-real
+
+# 批量匹配全片 6,573 帧（精确 GPU 搜索）
+python match.py --all
+
+# 全片快速匹配（s1 启用 2× 由粗到精筛选 + 精确 3×3 全分辨率核验，速度提升 2~3×）
+python match.py --all --fast
+```
+
+`data/moon-chosen/matches.json` 为每帧保留了可直接回切原图的精确字段：
+- `source_map`：`data/moon/lroc_color_poles_8k.tif` 或 `data/moon/ldem_16.tif`
+- `orig_x`, `orig_y`, `orig_w`, `orig_h`：原始高分辨率月表图上的精确像素切片区域（`x * scale`, `y * scale`, `w * scale`, `h * scale`）
+- `binary_map`, `map_kind`, `scale`, `quantile`, `x`, `y`, `error`, `accuracy`
 
 ---
 
@@ -117,6 +143,6 @@ python preprocess.py --quantiles 10 20 30 40 50 60 70 80 90
 - [x] 下载 Bad Apple!! 原始视频至 `data/`
 - [x] 下载 NASA CGI Moon Kit `lroc_color_poles_8k.tif` 与高程图 `ldem_16.tif` 至 `data/moon/`
 - [x] 编写 `prepare.py`，生成降采样二值化帧至 `data/bad-apple-img/`
-- [x] 编写 `preprocess.py`，以多分位数全分辨率二值化月表图并分类输出至 `data/moon-processed/`
-- [ ] 从月球表面地图中逐帧检索最相似区域并输出至 `data/moon-chosen/`
-- [ ] 合成月球表面版 Bad Apple!! 视频并对齐音轨
+- [x] 编写 `preprocess.py`，构建五级多尺度金字塔并多分位数二值化输出至 `data/moon-processed/{color,ldem}/s*/`
+- [x] 编写 `match.py`，实现 GPU 加速多尺度匹配并保存回切真实月表所需的 `matches.json` 元数据
+- [ ] 运行全片 6,573 帧匹配并回切真实月表图像，合成月球表面版 Bad Apple!! 视频并对齐音轨

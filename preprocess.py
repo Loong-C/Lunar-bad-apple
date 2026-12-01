@@ -1,13 +1,30 @@
-"""Binarize full-resolution lunar surface maps using multiple quantile thresholds.
+"""Build a multi-scale binary pyramid from lunar color and LDEM elevation maps.
 
-Generates categorized binary texture maps (no downsampling) under
-``data/moon-processed/`` so downstream frame matching can draw from a rich
-variety of light/dark lunar surface patterns across both albedo (color) and
-topography (LDEM elevation) data.
+For each lunar source map (``lroc_color_poles_8k.tif`` and ``ldem_16.tif``),
+builds pyramid levels ``s1, s2, s4, s8, s16`` (exact integer downscale factors
+for both 8192x4096 and 5760x2880), and binarizes each level with multiple
+quantile thresholds so downstream matching can capture both fine craters and
+large lunar maria silhouettes.
+
+Output layout::
+
+    data/moon-processed/
+    ├── color/
+    │   ├── s1/   # 8192x4096 (native resolution, no downsampling)
+    │   ├── s2/   # 4096x2048
+    │   ├── s4/   # 2048x1024
+    │   ├── s8/   # 1024x512
+    │   └── s16/  # 512x256
+    └── ldem/
+        ├── s1/   # 5760x2880 (native resolution, no downsampling)
+        ├── s2/   # 2880x1440
+        ├── s4/   # 1440x720
+        ├── s8/   # 720x360
+        └── s16/  # 360x180
 
 Usage:
     python preprocess.py
-    python preprocess.py --quantiles 10 20 30 40 50 60 70 80 90
+    python preprocess.py --scales 1 2 4 8 16 --quantiles 5 10 20 30 40 50 60 70 80 90 95
 """
 
 from __future__ import annotations
@@ -18,6 +35,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+DEFAULT_SCALES: tuple[int, ...] = (1, 2, 4, 8, 16)
 DEFAULT_QUANTILES: tuple[float, ...] = (5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 95)
 
 
@@ -54,55 +72,87 @@ def load_lunar_scalar_map(path: Path, kind: str) -> np.ndarray:
     raise ValueError(f"Unsupported map kind: {kind}")
 
 
-def binarize_by_quantiles(
+def downsample_scalar_map(scalar: np.ndarray, scale: int) -> np.ndarray:
+    """Downsample a 2D scalar map by an exact integer factor using area averaging."""
+    if scale == 1:
+        return scalar
+    height, width = scalar.shape
+    if height % scale != 0 or width % scale != 0:
+        raise ValueError(
+            f"Map size {width}x{height} is not evenly divisible by scale {scale}."
+        )
+    target_w = width // scale
+    target_h = height // scale
+    return cv2.resize(scalar, (target_w, target_h), interpolation=cv2.INTER_AREA)
+
+
+def build_pyramid_for_map(
     image_path: Path,
     kind: str,
-    output_subdir: Path,
+    kind_dir: Path,
+    scales: list[int] | tuple[int, ...],
     quantiles: list[float] | tuple[float, ...],
     png_compression: int = 6,
 ) -> list[dict[str, float | int | str]]:
-    """Binarize a full-resolution scalar map at each quantile threshold and save PNGs."""
-    scalar = load_lunar_scalar_map(image_path, kind)
-    height, width = scalar.shape
+    """Generate multi-scale quantile-binarized PNGs under ``kind_dir/s{scale}/``."""
+    scalar_full = load_lunar_scalar_map(image_path, kind)
+    kind_dir.mkdir(parents=True, exist_ok=True)
 
-    output_subdir.mkdir(parents=True, exist_ok=True)
-    for old_png in output_subdir.glob("*.png"):
-        old_png.unlink()
+    # Remove any legacy flat PNGs directly under color/ or ldem/
+    for legacy_png in kind_dir.glob("*.png"):
+        legacy_png.unlink()
 
-    thresholds = np.nanpercentile(scalar, quantiles)
-    valid_mask = ~np.isnan(scalar) if np.issubdtype(scalar.dtype, np.floating) else None
     png_params = [cv2.IMWRITE_PNG_COMPRESSION, png_compression]
-
     stem = image_path.stem
     results: list[dict[str, float | int | str]] = []
 
-    for q, thresh in zip(quantiles, thresholds):
-        binary = np.where(scalar >= thresh, 255, 0).astype(np.uint8)
-        if valid_mask is not None:
-            binary = np.where(valid_mask, binary, 0).astype(np.uint8)
+    for scale in scales:
+        level_scalar = downsample_scalar_map(scalar_full, scale)
+        height, width = level_scalar.shape
 
-        tag = format_quantile_tag(q)
-        out_path = output_subdir / f"{stem}_{tag}.png"
-        if not cv2.imwrite(str(out_path), binary, png_params):
-            raise RuntimeError(f"Failed to write binary map: {out_path}")
+        scale_dir = kind_dir / f"s{scale}"
+        scale_dir.mkdir(parents=True, exist_ok=True)
+        for old_png in scale_dir.glob("*.png"):
+            old_png.unlink()
 
-        white_ratio = float((binary == 255).mean())
-        size_mib = out_path.stat().st_size / (1024 * 1024)
-        results.append(
-            {
-                "quantile": float(q),
-                "threshold": float(thresh),
-                "white_ratio": white_ratio,
-                "width": width,
-                "height": height,
-                "size_mib": size_mib,
-                "path": str(out_path),
-            }
+        thresholds = np.nanpercentile(level_scalar, quantiles)
+        valid_mask = (
+            ~np.isnan(level_scalar)
+            if np.issubdtype(level_scalar.dtype, np.floating)
+            else None
+        )
+
+        print(f"  [{kind}/s{scale}] {width}x{height} (1/{scale} scale)")
+        for q, thresh in zip(quantiles, thresholds):
+            binary = np.where(level_scalar >= thresh, 255, 0).astype(np.uint8)
+            if valid_mask is not None:
+                binary = np.where(valid_mask, binary, 0).astype(np.uint8)
+
+            tag = format_quantile_tag(q)
+            out_path = scale_dir / f"{stem}_s{scale}_{tag}.png"
+            if not cv2.imwrite(str(out_path), binary, png_params):
+                raise RuntimeError(f"Failed to write binary map: {out_path}")
+
+            white_ratio = float((binary == 255).mean())
+            size_mib = out_path.stat().st_size / (1024 * 1024)
+            results.append(
+                {
+                    "kind": kind,
+                    "scale": int(scale),
+                    "quantile": float(q),
+                    "threshold": float(thresh),
+                    "white_ratio": white_ratio,
+                    "width": width,
+                    "height": height,
+                    "size_mib": size_mib,
+                    "path": str(out_path),
+                }
+            )
+        level_mib = sum(
+            r["size_mib"] for r in results if r["kind"] == kind and r["scale"] == scale
         )
         print(
-            f"  [{kind}] {out_path.name}: {width}x{height}, "
-            f"q={q:g}%, thresh={thresh:.4f}, white={white_ratio * 100:5.2f}%, "
-            f"size={size_mib:.2f} MiB"
+            f"    -> saved {len(quantiles)} quantile maps ({level_mib:.2f} MiB)"
         )
 
     return results
@@ -111,27 +161,34 @@ def binarize_by_quantiles(
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Binarize full-resolution lunar color and LDEM elevation maps "
-            "using multiple quantile thresholds."
+            "Build multi-scale quantile-binarized pyramids from lunar color "
+            "and LDEM elevation maps."
         )
     )
     parser.add_argument(
         "--color-map",
         type=Path,
         default=Path("data/moon/lroc_color_poles_8k.tif"),
-        help="Path to the lunar color/albedo map (default: data/moon/lroc_color_poles_8k.tif)",
+        help="Path to lunar color map (default: data/moon/lroc_color_poles_8k.tif)",
     )
     parser.add_argument(
         "--ldem-map",
         type=Path,
         default=Path("data/moon/ldem_16.tif"),
-        help="Path to the lunar elevation map (default: data/moon/ldem_16.tif)",
+        help="Path to lunar elevation map (default: data/moon/ldem_16.tif)",
     )
     parser.add_argument(
         "--output",
         type=Path,
         default=Path("data/moon-processed"),
-        help="Root output directory for categorized binary maps (default: data/moon-processed)",
+        help="Root output directory (default: data/moon-processed)",
+    )
+    parser.add_argument(
+        "--scales",
+        type=int,
+        nargs="+",
+        default=list(DEFAULT_SCALES),
+        help="Integer pyramid downscale factors (default: 1 2 4 8 16)",
     )
     parser.add_argument(
         "--quantiles",
@@ -155,24 +212,30 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    scales = sorted(set(args.scales))
+    if not scales or any(s < 1 for s in scales):
+        raise ValueError("All scales must be positive integers (>= 1).")
+
     quantiles = sorted(set(args.quantiles))
     if not quantiles or any(q <= 0 or q >= 100 for q in quantiles):
         raise ValueError("All quantiles must be strictly between 0 and 100.")
 
-    print(f"Processing lunar color map: {args.color_map}")
-    color_results = binarize_by_quantiles(
+    print(f"Building pyramid for lunar color map: {args.color_map}")
+    color_results = build_pyramid_for_map(
         image_path=args.color_map,
         kind="color",
-        output_subdir=args.output / "color",
+        kind_dir=args.output / "color",
+        scales=scales,
         quantiles=quantiles,
         png_compression=args.compression,
     )
 
-    print(f"Processing lunar elevation map: {args.ldem_map}")
-    ldem_results = binarize_by_quantiles(
+    print(f"Building pyramid for lunar elevation map: {args.ldem_map}")
+    ldem_results = build_pyramid_for_map(
         image_path=args.ldem_map,
         kind="ldem",
-        output_subdir=args.output / "ldem",
+        kind_dir=args.output / "ldem",
+        scales=scales,
         quantiles=quantiles,
         png_compression=args.compression,
     )
@@ -180,7 +243,7 @@ def main() -> None:
     total_files = len(color_results) + len(ldem_results)
     total_mib = sum(r["size_mib"] for r in color_results + ldem_results)
     print(
-        f"Done! Generated {total_files} full-resolution binary lunar maps "
+        f"Done! Generated {total_files} binary pyramid maps across scales {scales} "
         f"({total_mib:.2f} MiB total) under {args.output}"
     )
 
