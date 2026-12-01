@@ -155,6 +155,9 @@ python match.py --kind color --scales 1 2 4 8 16 --frame 01000.png
 读取 `data/moon-chosen/<kind>/matches.json`，直接从原始 NASA 8K 彩色图或高程图无黑边旋转回切每一帧，应用阈值对比度增强，并通过 `ffmpeg` 压制 H.264 MP4 并按帧区间精准对齐 `data/bad-apple.mp4` 原片音轨：
 
 ```bash
+# 渲染 1920×1080 Full HD 成品展示版（左侧 1360×1020 高清实拍月表 + HUD，右侧原片小屏 + 全月图定位 + 遥测面板）
+python render.py --kind color --layout showcase --output output/lunar_bad_apple_color_showcase_1080p.mp4
+
 # 渲染纯实拍月表版（可加 --hud 叠加实时月球经纬度与准确率）
 python render.py --kind color --hud --output output/lunar_bad_apple_color.mp4
 
@@ -171,6 +174,7 @@ python render.py --layout compare-kinds --start 1150 --end 1269 --output output/
 
 | 版本 | 匹配帧数 | 全片平均准确率 | 准确率范围 | 镜像帧占比 | 反色帧占比 | 匹配耗时 | 成片输出 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **1080p 横屏成品展示版 (`color`)** | 6,573 / 6,573 | **`90.93%`** | `71.97% ~ 100.00%` | `48.9%` (3,211) | `56.2%` (3,694) | 渲染 `3.1 min` | `output/lunar_bad_apple_color_showcase_1080p.mp4` |
 | **纯实拍纹理版 (`color`)** | 6,573 / 6,573 | **`90.93%`** | `71.97% ~ 100.00%` | `48.9%` (3,211) | `56.2%` (3,694) | `85.8 min` | `output/lunar_bad_apple_color.mp4` (`_hud.mp4`) |
 | **纯地形高程版 (`ldem`)** | 6,573 / 6,573 | **`92.97%`** | `75.50% ~ 100.00%` | `48.2%` (3,167) | `52.9%` (3,476) | `53.7 min` | `output/lunar_bad_apple_ldem.mp4` (`_hud.mp4`) |
 | **双版本三联对比** | 6,573 / 6,573 | — | — | — | — | 渲染 `< 30 s` | `output/lunar_bad_apple_compare_kinds.mp4` |
