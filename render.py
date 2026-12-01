@@ -442,24 +442,24 @@ class OriginalVideoReader:
 
 
 class ShowcaseRenderer:
-    """1920x1080 widescreen showcase layout: large Lunar HUD + right Original PV & Map."""
+    """1920x1080 widescreen minimalist showcase: pure 4:3 Lunar stage + Swiss-grid sidebar."""
 
     W = 1920
     H = 1080
 
-    # Left main lunar stage (exact 4:3)
-    MAIN_X, MAIN_Y, MAIN_W, MAIN_H = 24, 30, 1360, 1020
-    MAIN_HUD_H = 44
+    # Left main lunar stage: pure unobstructed 4:3 (1360x1020)
+    MAIN_X, MAIN_Y, MAIN_W, MAIN_H = 28, 30, 1360, 1020
 
-    # Right sidebar cards (x: 1408..1896, width 488)
-    SIDE_X, SIDE_W = 1408, 488
-    PV_CARD_Y, PV_CARD_H = 30, 404
-    PV_X, PV_Y, PV_W, PV_H = 1412, 68, 480, 360
+    # Right sidebar (flush aligned y: 30..1050, width 480)
+    SIDE_X, SIDE_W = 1414, 480
 
-    MAP_CARD_Y, MAP_CARD_H = 450, 286
-    MAP_X, MAP_Y, MAP_W, MAP_H = 1412, 488, 480, 240
+    PV_HDR_Y = 30
+    PV_X, PV_Y, PV_W, PV_H = 1414, 56, 480, 360  # bottom = 416
 
-    INFO_CARD_Y, INFO_CARD_H = 752, 298
+    MAP_HDR_Y = 444
+    MAP_X, MAP_Y, MAP_W, MAP_H = 1414, 470, 480, 240  # bottom = 710
+
+    INFO_Y, INFO_H = 742, 308  # bottom = 1050 (flush with main stage!)
 
     def __init__(
         self,
@@ -481,31 +481,29 @@ class ShowcaseRenderer:
         self.orig_reader = OriginalVideoReader(
             orig_video_path, frames_dir, (self.PV_W, self.PV_H)
         )
-        self.trail: deque[tuple[int, int]] = deque(maxlen=15)
+        self.trail: deque[tuple[int, int]] = deque(maxlen=14)
 
-        # Load crisp system fonts
+        # Clean editorial typography (Segoe UI + Consolas)
         self.f_title = _load_ui_font(("seguisb.ttf", "arialbd.ttf"), 24)
-        self.f_sub = _load_ui_font(("segoeui.ttf", "arial.ttf"), 14)
-        self.f_hdr = _load_ui_font(("seguisb.ttf", "arialbd.ttf"), 14)
-        self.f_mono_hdr = _load_ui_font(("consolab.ttf", "consola.ttf"), 14)
-        self.f_hud = _load_ui_font(("consolab.ttf", "consola.ttf"), 17)
-        self.f_label = _load_ui_font(("segoeui.ttf", "arial.ttf"), 13)
-        self.f_val = _load_ui_font(("consolab.ttf", "consola.ttf"), 18)
-        self.f_acc = _load_ui_font(("consolab.ttf", "consola.ttf"), 30)
+        self.f_sub = _load_ui_font(("segoeui.ttf", "arial.ttf"), 13)
+        self.f_micro = _load_ui_font(("segoeui.ttf", "arial.ttf"), 12)
+        self.f_mono_sm = _load_ui_font(("consola.ttf", "arial.ttf"), 13)
+        self.f_mono_md = _load_ui_font(("consola.ttf", "arial.ttf"), 16)
+        self.f_mono_bold = _load_ui_font(("consolab.ttf", "consola.ttf"), 16)
+        self.f_acc = _load_ui_font(("consolab.ttf", "consola.ttf"), 34)
 
         self.base_canvas = self._build_static_canvas()
         self.base_minimap = self._build_minimap_base()
 
     def _build_static_canvas(self) -> np.ndarray:
-        # Deep space charcoal background (RGB -> converted to BGR at end)
-        img = Image.new("RGB", (self.W, self.H), (11, 14, 20))
+        # Pure neutral matte obsidian black (zero blue-tinted SaaS cast)
+        img = Image.new("RGB", (self.W, self.H), (8, 8, 9))
         draw = ImageDraw.Draw(img)
 
-        card_bg = (18, 23, 34)
-        border = (42, 52, 70)
-        accent = (82, 205, 255)
+        hairline = (38, 38, 42)
+        label_col = (128, 128, 134)
 
-        # Main stage frame
+        # 1px hairline frames around main stage, PV, and minimap
         draw.rectangle(
             [
                 self.MAIN_X - 1,
@@ -513,68 +511,45 @@ class ShowcaseRenderer:
                 self.MAIN_X + self.MAIN_W,
                 self.MAIN_Y + self.MAIN_H,
             ],
-            outline=border,
+            outline=hairline,
+            width=1,
+        )
+        draw.rectangle(
+            [
+                self.PV_X - 1,
+                self.PV_Y - 1,
+                self.PV_X + self.PV_W,
+                self.PV_Y + self.PV_H,
+            ],
+            outline=hairline,
+            width=1,
+        )
+        draw.rectangle(
+            [
+                self.MAP_X - 1,
+                self.MAP_Y - 1,
+                self.MAP_X + self.MAP_W,
+                self.MAP_Y + self.MAP_H,
+            ],
+            outline=hairline,
             width=1,
         )
 
-        # Card 1: Original PV
-        draw.rectangle(
-            [
-                self.SIDE_X,
-                self.PV_CARD_Y,
-                self.SIDE_X + self.SIDE_W - 1,
-                self.PV_CARD_Y + self.PV_CARD_H - 1,
-            ],
-            fill=card_bg,
-            outline=border,
-            width=1,
-        )
-        draw.ellipse(
-            [self.SIDE_X + 12, self.PV_CARD_Y + 14, self.SIDE_X + 20, self.PV_CARD_Y + 22],
-            fill=accent,
-        )
+        # Minimal tracked micro-headers (no colored dots or heavy card boxes)
         draw.text(
-            (self.SIDE_X + 28, self.PV_CARD_Y + 10),
-            "ORIGINAL PV",
-            font=self.f_hdr,
-            fill=(226, 234, 246),
+            (self.SIDE_X, self.PV_HDR_Y + 4),
+            "ORIGINAL  PV",
+            font=self.f_micro,
+            fill=label_col,
         )
-
-        # Card 2: Lunar Surface Locator
-        draw.rectangle(
-            [
-                self.SIDE_X,
-                self.MAP_CARD_Y,
-                self.SIDE_X + self.SIDE_W - 1,
-                self.MAP_CARD_Y + self.MAP_CARD_H - 1,
-            ],
-            fill=card_bg,
-            outline=border,
-            width=1,
-        )
-        draw.ellipse(
-            [self.SIDE_X + 12, self.MAP_CARD_Y + 14, self.SIDE_X + 20, self.MAP_CARD_Y + 22],
-            fill=(255, 198, 92),
-        )
+        map_lbl = "LROC 8K  ·  SURFACE" if self.kind == "color" else "LOLA LDEM  ·  SURFACE"
         draw.text(
-            (self.SIDE_X + 28, self.MAP_CARD_Y + 10),
-            "LUNAR SURFACE MAP",
-            font=self.f_hdr,
-            fill=(226, 234, 246),
+            (self.SIDE_X, self.MAP_HDR_Y + 4),
+            map_lbl,
+            font=self.f_micro,
+            fill=label_col,
         )
 
-        # Card 3: Telemetry panel frame
-        draw.rectangle(
-            [
-                self.SIDE_X,
-                self.INFO_CARD_Y,
-                self.SIDE_X + self.SIDE_W - 1,
-                self.INFO_CARD_Y + self.INFO_CARD_H - 1,
-            ],
-            fill=card_bg,
-            outline=border,
-            width=1,
-        )
         return cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
 
     def _build_minimap_base(self) -> np.ndarray:
@@ -587,25 +562,40 @@ class ShowcaseRenderer:
                 np.uint8
             )
             mini = cv2.cvtColor(mini, cv2.COLOR_GRAY2BGR)
-        # Slightly dim and cool-tint the full Moon map so the live reticle pops
-        mini = (mini.astype(np.float32) * 0.58).astype(np.uint8)
-        # Subtle equirectangular lat/lon grid (60° lon, 30° lat)
-        grid_col = (68, 62, 54)
+        # Neutral darkened silver lunar map
+        gray = cv2.cvtColor(mini, cv2.COLOR_BGR2GRAY)
+        mini = cv2.cvtColor((gray.astype(np.float32) * 0.50).astype(np.uint8), cv2.COLOR_GRAY2BGR)
+
+        # Ultra-subtle optical tick marks + hairline equator/prime meridian
+        faint = (42, 42, 44)
+        cv2.line(mini, (0, self.MAP_H // 2), (self.MAP_W - 1, self.MAP_H // 2), faint, 1)
+        cv2.line(mini, (self.MAP_W // 2, 0), (self.MAP_W // 2, self.MAP_H - 1), faint, 1)
+        tick = (74, 74, 78)
         for frac in (1 / 6, 2 / 6, 3 / 6, 4 / 6, 5 / 6):
             gx = int(round(frac * self.MAP_W))
-            cv2.line(mini, (gx, 0), (gx, self.MAP_H - 1), grid_col, 1)
-        for frac in (1 / 6, 2 / 6, 3 / 6, 4 / 6, 5 / 6):
+            cv2.line(mini, (gx, 0), (gx, 5), tick, 1)
+            cv2.line(mini, (gx, self.MAP_H - 6), (gx, self.MAP_H - 1), tick, 1)
+        for frac in (1 / 4, 2 / 4, 3 / 4):
             gy = int(round(frac * self.MAP_H))
-            cv2.line(mini, (0, gy), (self.MAP_W - 1, gy), grid_col, 1)
-        # Slightly brighter equator & prime meridian
-        cv2.line(mini, (0, self.MAP_H // 2), (self.MAP_W - 1, self.MAP_H // 2), (96, 86, 74), 1)
-        cv2.line(mini, (self.MAP_W // 2, 0), (self.MAP_W // 2, self.MAP_H - 1), (96, 86, 74), 1)
+            cv2.line(mini, (0, gy), (5, gy), tick, 1)
+            cv2.line(mini, (self.MAP_W - 6, gy), (self.MAP_W - 1, gy), tick, 1)
         return mini
 
     def _fmt_time(self, sec: float) -> str:
         m = int(sec // 60)
         s = sec - m * 60
         return f"{m:02d}:{s:04.1f}"
+
+    def _fmt_coord_pretty(self, rec: dict[str, object]) -> str:
+        mw = float(rec.get("orig_map_width", 0) or 0)
+        mh = float(rec.get("orig_map_height", 0) or 0)
+        if mw <= 0 or mh <= 0:
+            return "--.-°N   ---.-°E"
+        lon = (float(rec["orig_cx"]) / mw - 0.5) * 360.0
+        lat = (0.5 - float(rec["orig_cy"]) / mh) * 180.0
+        ns = "N" if lat >= 0 else "S"
+        ew = "E" if lon >= 0 else "W"
+        return f"{abs(lat):04.1f}°{ns}  {abs(lon):05.1f}°{ew}"
 
     def render_frame(self, rec: dict[str, object], seq_idx: int) -> np.ndarray:
         canvas = self.base_canvas.copy()
@@ -616,9 +606,9 @@ class ShowcaseRenderer:
         angle = float(rec["angle"])
         flip_h = bool(rec["flip_h"])
         inverted = bool(rec["inverted"])
-        coord = lunar_lat_lon_str(rec)
+        coord = self._fmt_coord_pretty(rec)
 
-        # 1. Main high-res lunar stage (1360x1020)
+        # 1. Pure unobstructed high-res lunar stage (1360x1020, NO overlaid HUD!)
         main_img = crop_real_lunar_patch_hires(
             rec,
             self.source_cache,
@@ -626,37 +616,6 @@ class ShowcaseRenderer:
             tone_mode=self.real_tone,
             tone_gamma=self.tone_gamma,
         )
-
-        # Translucent HUD strip on bottom of main stage (matching lunar_bad_apple_color_hud)
-        hud_y0 = self.MAIN_H - self.MAIN_HUD_H
-        hud_strip = main_img[hud_y0:, :].copy()
-        hud_bg = np.full_like(hud_strip, (20, 14, 11))
-        cv2.addWeighted(hud_bg, 0.70, hud_strip, 0.30, 0, hud_strip)
-        cv2.line(hud_strip, (0, 0), (self.MAIN_W - 1, 0), (80, 68, 54), 1)
-
-        hud_pil = Image.fromarray(cv2.cvtColor(hud_strip, cv2.COLOR_BGR2RGB))
-        hd = ImageDraw.Draw(hud_pil)
-        tags = [f"{angle:5.1f}°"]
-        if flip_h:
-            tags.append("MIRROR")
-        if inverted:
-            tags.append("INVERT")
-        kind_tag = "LROC 8K" if self.kind == "color" else "LOLA LDEM"
-        hud_left = (
-            f"#{frame_idx:05d} / {self.total_frames:05d}   |   "
-            f"{kind_tag}  s{rec['scale']}/{rec['quantile']}   |   "
-            f"{' · '.join(tags)}   |   {coord}"
-        )
-        hud_right = f"ACC {acc_pct:5.1f}%"
-        hd.text((16, 12), hud_left, font=self.f_hud, fill=(232, 238, 248))
-        rw = hd.textlength(hud_right, font=self.f_hud)
-        hd.text(
-            (self.MAIN_W - 16 - rw, 12),
-            hud_right,
-            font=self.f_hud,
-            fill=(100, 232, 210),
-        )
-        main_img[hud_y0:, :] = cv2.cvtColor(np.array(hud_pil), cv2.COLOR_RGB2BGR)
         canvas[
             self.MAIN_Y : self.MAIN_Y + self.MAIN_H,
             self.MAIN_X : self.MAIN_X + self.MAIN_W,
@@ -669,7 +628,7 @@ class ShowcaseRenderer:
             self.PV_X : self.PV_X + self.PV_W,
         ] = orig_pv
 
-        # 3. Live lunar locator minimap (480x240)
+        # 3. Optical-reticle lunar locator minimap (480x240)
         mini = self.base_minimap.copy()
         mw = float(rec.get("orig_map_width", 8192) or 8192)
         mh = float(rec.get("orig_map_height", 4096) or 4096)
@@ -679,115 +638,130 @@ class ShowcaseRenderer:
 
         pts = list(self.trail)
         for ti, (px, py) in enumerate(pts[:-1]):
-            alpha_f = (ti + 1) / max(len(pts), 1)
-            col = (int(220 * alpha_f), int(180 * alpha_f), int(70 * alpha_f))
-            cv2.circle(mini, (px, py), 2, col, -1, cv2.LINE_AA)
+            v = int(70 + 110 * ((ti + 1) / max(len(pts), 1)))
+            cv2.circle(mini, (px, py), 1, (v, v, v), -1, cv2.LINE_AA)
 
-        # Glowing target reticle at current lunar match
-        cv2.line(mini, (max(0, mx - 16), my), (min(self.MAP_W - 1, mx + 16), my), (255, 215, 85), 1, cv2.LINE_AA)
-        cv2.line(mini, (mx, max(0, my - 16)), (mx, min(self.MAP_H - 1, my + 16)), (255, 215, 85), 1, cv2.LINE_AA)
-        cv2.circle(mini, (mx, my), 9, (255, 205, 70), 2, cv2.LINE_AA)
-        cv2.circle(mini, (mx, my), 3, (110, 235, 255), -1, cv2.LINE_AA)
+        # Open-center optical crosshair (Apollo/LRO reticle style, warm silver-gold BGR)
+        ret_col = (176, 212, 232)
+        gap, arm = 5, 15
+        cv2.line(mini, (max(0, mx - arm), my), (max(0, mx - gap), my), ret_col, 1, cv2.LINE_AA)
+        cv2.line(mini, (min(self.MAP_W - 1, mx + gap), my), (min(self.MAP_W - 1, mx + arm), my), ret_col, 1, cv2.LINE_AA)
+        cv2.line(mini, (mx, max(0, my - arm)), (mx, max(0, my - gap)), ret_col, 1, cv2.LINE_AA)
+        cv2.line(mini, (mx, min(self.MAP_H - 1, my + gap)), (mx, min(self.MAP_H - 1, my + arm)), ret_col, 1, cv2.LINE_AA)
+        cv2.circle(mini, (mx, my), 8, ret_col, 1, cv2.LINE_AA)
+        cv2.circle(mini, (mx, my), 2, (245, 245, 248), -1, cv2.LINE_AA)
         canvas[
             self.MAP_Y : self.MAP_Y + self.MAP_H,
             self.MAP_X : self.MAP_X + self.MAP_W,
         ] = mini
 
-        # 4. Crisp Pillow rendering for sidebar dynamic headers + bottom telemetry card
-        # 4a. PV card timecode badge
+        # 4a. PV header timecode (right-aligned, pure monochrome)
         cur_t = self._fmt_time((frame_idx - 1) / self.fps)
         tot_t = self._fmt_time(self.total_frames / self.fps)
-        pv_hdr = canvas[self.PV_CARD_Y : self.PV_CARD_Y + 34, self.SIDE_X : self.SIDE_X + self.SIDE_W]
+        pv_hdr = canvas[self.PV_HDR_Y : self.PV_HDR_Y + 24, self.SIDE_X : self.SIDE_X + self.SIDE_W]
         pv_pil = Image.fromarray(cv2.cvtColor(pv_hdr, cv2.COLOR_BGR2RGB))
         pvd = ImageDraw.Draw(pv_pil)
-        tc_str = f"{cur_t} / {tot_t}"
-        tw = pvd.textlength(tc_str, font=self.f_mono_hdr)
-        pvd.text((self.SIDE_W - 14 - tw, 10), tc_str, font=self.f_mono_hdr, fill=(145, 165, 192))
-        canvas[self.PV_CARD_Y : self.PV_CARD_Y + 34, self.SIDE_X : self.SIDE_X + self.SIDE_W] = (
+        tc_str = f"{cur_t}  /  {tot_t}"
+        tw = pvd.textlength(tc_str, font=self.f_mono_sm)
+        pvd.text((self.SIDE_W - tw, 4), tc_str, font=self.f_mono_sm, fill=(182, 182, 188))
+        canvas[self.PV_HDR_Y : self.PV_HDR_Y + 24, self.SIDE_X : self.SIDE_X + self.SIDE_W] = (
             cv2.cvtColor(np.array(pv_pil), cv2.COLOR_RGB2BGR)
         )
 
-        # 4b. Map card lat/lon badge
-        map_hdr = canvas[self.MAP_CARD_Y : self.MAP_CARD_Y + 34, self.SIDE_X : self.SIDE_X + self.SIDE_W]
+        # 4b. Map header live lunar coordinates
+        map_hdr = canvas[self.MAP_HDR_Y : self.MAP_HDR_Y + 24, self.SIDE_X : self.SIDE_X + self.SIDE_W]
         map_pil = Image.fromarray(cv2.cvtColor(map_hdr, cv2.COLOR_BGR2RGB))
         md = ImageDraw.Draw(map_pil)
-        cw = md.textlength(coord, font=self.f_mono_hdr)
-        md.text((self.SIDE_W - 14 - cw, 10), coord, font=self.f_mono_hdr, fill=(255, 206, 105))
-        canvas[self.MAP_CARD_Y : self.MAP_CARD_Y + 34, self.SIDE_X : self.SIDE_X + self.SIDE_W] = (
+        cw = md.textlength(coord, font=self.f_mono_sm)
+        md.text((self.SIDE_W - cw, 4), coord, font=self.f_mono_sm, fill=(224, 212, 182))
+        canvas[self.MAP_HDR_Y : self.MAP_HDR_Y + 24, self.SIDE_X : self.SIDE_X + self.SIDE_W] = (
             cv2.cvtColor(np.array(map_pil), cv2.COLOR_RGB2BGR)
         )
 
-        # 4c. Bottom telemetry card (488 x 298)
-        info_pil = Image.new("RGB", (self.SIDE_W - 2, self.INFO_CARD_H - 2), (18, 23, 34))
-        idraw = ImageDraw.Draw(info_pil)
-        cw_in = self.SIDE_W - 2
+        # 4c. Bottom Swiss-grid minimalist mission spec block (480 x 308, zero boxes/pills!)
+        info_pil = Image.new("RGB", (self.SIDE_W, self.INFO_H), (8, 8, 9))
+        d = ImageDraw.Draw(info_pil)
+        w = self.SIDE_W
 
-        idraw.text((18, 14), "LUNAR BAD APPLE!!", font=self.f_title, fill=(242, 246, 255))
+        c_hi = (240, 240, 242)
+        c_mid = (166, 166, 172)
+        c_dim = (102, 102, 108)
+        c_accent = (224, 212, 182)  # restrained lunar instrument pale gold
+        c_rule = (36, 36, 40)
+
+        # Top architectural rule
+        d.line([(0, 0), (w, 0)], fill=(195, 195, 200), width=1)
+
+        # Title & dataset subtitle
+        d.text((0, 16), "LUNAR BAD APPLE!!", font=self.f_title, fill=c_hi)
         edition = (
-            "NASA CGI Moon Kit  ·  LROC 8K Color Edition"
+            "NASA CGI Moon Kit  ·  LROC 8K Color"
             if self.kind == "color"
-            else "NASA CGI Moon Kit  ·  LOLA LDEM Edition"
+            else "NASA CGI Moon Kit  ·  LOLA Elevation"
         )
-        idraw.text((18, 46), edition, font=self.f_sub, fill=(138, 154, 180))
-        idraw.line([(18, 72), (cw_in - 18, 72)], fill=(38, 48, 66), width=1)
+        d.text((0, 48), edition, font=self.f_sub, fill=c_dim)
 
-        # Accuracy section
-        idraw.text((18, 84), "PIXEL ACCURACY", font=self.f_label, fill=(138, 154, 180))
+        d.line([(0, 78), (w, 78)], fill=c_rule, width=1)
+
+        # Accuracy hero metric (clean tabular readout, no neon bar)
+        d.text((0, 96), "MATCH ACCURACY", font=self.f_micro, fill=c_dim)
+        d.text((0, 114), "HAMMING SIMILARITY", font=self.f_micro, fill=(68, 68, 74))
         acc_str = f"{acc_pct:5.2f}%"
-        aw = idraw.textlength(acc_str, font=self.f_acc)
-        idraw.text((cw_in - 18 - aw, 78), acc_str, font=self.f_acc, fill=(100, 232, 210))
+        aw = d.textlength(acc_str, font=self.f_acc)
+        d.text((w - aw, 92), acc_str, font=self.f_acc, fill=c_hi)
 
-        bar_x0, bar_x1, bar_y0, bar_y1 = 18, cw_in - 18, 118, 128
-        idraw.rounded_rectangle([bar_x0, bar_y0, bar_x1, bar_y1], radius=4, fill=(32, 40, 56))
-        fill_w = max(8, int((bar_x1 - bar_x0) * np.clip(acc, 0.0, 1.0)))
-        idraw.rounded_rectangle(
-            [bar_x0, bar_y0, bar_x0 + fill_w, bar_y1], radius=4, fill=(82, 214, 215)
-        )
+        d.line([(0, 144), (w, 144)], fill=c_rule, width=1)
 
-        # 2x2 telemetry pills
-        pills = [
-            ("ROTATION", f"{angle:5.1f}°", (236, 242, 252)),
-            ("POLARITY", "INVERTED" if inverted else "NORMAL", (255, 198, 108) if inverted else (175, 225, 255)),
-            ("MIRROR", "FLIPPED" if flip_h else "NORMAL", (255, 198, 108) if flip_h else (175, 225, 255)),
-            ("QUANTILE", f"{rec['quantile']} (t={rec.get('threshold', '-')})", (210, 222, 240)),
+        # Clean 2-column Swiss tabular telemetry (no pills, no boxes)
+        thr_val = rec.get("threshold")
+        thr_str = f"{float(thr_val):.1f}" if thr_val is not None else "-"
+        rows = [
+            (
+                ("ROTATION", f"{angle:5.1f}°", c_hi),
+                ("POLARITY", "INVERTED" if inverted else "NORMAL", c_accent if inverted else c_mid),
+            ),
+            (
+                ("MIRROR", "FLIPPED" if flip_h else "OFF", c_accent if flip_h else c_mid),
+                ("QUANTILE", str(rec["quantile"]).upper(), c_hi),
+            ),
+            (
+                ("THRESHOLD", thr_str, c_mid),
+                ("SCALE", f"S{rec['scale']}  1:1", c_mid),
+            ),
         ]
-        pill_w = (cw_in - 18 * 2 - 12) // 2
-        pill_h = 44
-        for idx_p, (lbl, val, vcol) in enumerate(pills):
-            col_i = idx_p % 2
-            row_i = idx_p // 2
-            px0 = 18 + col_i * (pill_w + 12)
-            py0 = 142 + row_i * (pill_h + 10)
-            idraw.rounded_rectangle(
-                [px0, py0, px0 + pill_w, py0 + pill_h],
-                radius=6,
-                fill=(25, 32, 46),
-                outline=(42, 54, 74),
-                width=1,
-            )
-            idraw.text((px0 + 10, py0 + 5), lbl, font=self.f_label, fill=(130, 146, 172))
-            idraw.text((px0 + 10, py0 + 21), val, font=self.f_val, fill=vcol)
 
-        # Bottom frame timeline bar
+        col2_x = 256
+        for r_idx, ((k1, v1, vc1), (k2, v2, vc2)) in enumerate(rows):
+            ry = 158 + r_idx * 34
+            d.text((0, ry + 2), k1, font=self.f_micro, fill=c_dim)
+            v1_w = d.textlength(v1, font=self.f_mono_md)
+            d.text((col2_x - 24 - v1_w, ry), v1, font=self.f_mono_md, fill=vc1)
+
+            d.text((col2_x, ry + 2), k2, font=self.f_micro, fill=c_dim)
+            v2_w = d.textlength(v2, font=self.f_mono_md)
+            d.text((w - v2_w, ry), v2, font=self.f_mono_md, fill=vc2)
+
+        # Bottom hairline timeline flush with main stage bottom
+        d.line([(0, 266), (w, 266)], fill=c_rule, width=1)
         prog = frame_idx / max(float(self.total_frames), 1.0)
-        idraw.text(
-            (18, 252),
+        d.text(
+            (0, 278),
             f"FRAME  {frame_idx:05d} / {self.total_frames:05d}",
-            font=self.f_mono_hdr,
-            fill=(165, 180, 205),
+            font=self.f_mono_sm,
+            fill=c_mid,
         )
         pct_s = f"{prog * 100:5.1f}%"
-        pw = idraw.textlength(pct_s, font=self.f_mono_hdr)
-        idraw.text((cw_in - 18 - pw, 252), pct_s, font=self.f_mono_hdr, fill=(165, 180, 205))
+        pw = d.textlength(pct_s, font=self.f_mono_sm)
+        d.text((w - pw, 278), pct_s, font=self.f_mono_sm, fill=c_mid)
 
-        tb_y0, tb_y1 = 274, 282
-        idraw.rounded_rectangle([18, tb_y0, cw_in - 18, tb_y1], radius=3, fill=(32, 40, 56))
-        tb_fill = max(6, int((cw_in - 36) * np.clip(prog, 0.0, 1.0)))
-        idraw.rounded_rectangle([18, tb_y0, 18 + tb_fill, tb_y1], radius=3, fill=(92, 184, 255))
+        # Ultra-thin 2px precision timeline rule
+        d.line([(0, 304), (w, 304)], fill=(42, 42, 46), width=2)
+        fill_x = max(2, int(round(w * np.clip(prog, 0.0, 1.0))))
+        d.line([(0, 304), (fill_x, 304)], fill=c_hi, width=2)
 
         canvas[
-            self.INFO_CARD_Y + 1 : self.INFO_CARD_Y + self.INFO_CARD_H - 1,
-            self.SIDE_X + 1 : self.SIDE_X + self.SIDE_W - 1,
+            self.INFO_Y : self.INFO_Y + self.INFO_H,
+            self.SIDE_X : self.SIDE_X + self.SIDE_W,
         ] = cv2.cvtColor(np.array(info_pil), cv2.COLOR_RGB2BGR)
 
         return canvas

@@ -155,7 +155,7 @@ python match.py --kind color --scales 1 2 4 8 16 --frame 01000.png
 读取 `data/moon-chosen/<kind>/matches.json`，直接从原始 NASA 8K 彩色图或高程图无黑边旋转回切每一帧，应用阈值对比度增强，并通过 `ffmpeg` 压制 H.264 MP4 并按帧区间精准对齐 `data/bad-apple.mp4` 原片音轨：
 
 ```bash
-# 渲染 1920×1080 Full HD 成品展示版（左侧 1360×1020 高清实拍月表 + HUD，右侧原片小屏 + 全月图定位 + 遥测面板）
+# 渲染 1920×1080 Full HD 极简成品展示版（左侧 1360×1020 纯净高清实拍月表，右侧原片小屏 + 光学准星全月定位 + 瑞士网格遥测）
 python render.py --kind color --layout showcase --output output/lunar_bad_apple_color_showcase_1080p.mp4
 
 # 渲染纯实拍月表版（可加 --hud 叠加实时月球经纬度与准确率）
