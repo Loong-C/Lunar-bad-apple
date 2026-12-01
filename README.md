@@ -29,7 +29,9 @@ Lunar-bad-apple/
     │   │   └── s1/ s2/ s4/ s8/ s16/ # 8192×4096 ~ 512×256
     │   └── ldem/
     │       └── s1/ s2/ s4/ s8/ s16/ # 5760×2880 ~ 360×180
-    └── moon-chosen/              # 逐帧最优匹配结果、回切元数据 (matches.json) 及可选真实月表切片
+    └── moon-chosen/              # 按图源分离存放的逐帧匹配结果与回切元数据
+        ├── color/                # 纯实拍月表 (LROC) 匹配帧与 matches.json
+        └── ldem/                 # 纯高程地形 (LOLA) 匹配帧与 matches.json
 ```
 
 > 注：原始视频、8K 月表 TIFF 以及数千张帧图像体积较大，已在 `.gitignore` 中排除，仓库通过 `.gitkeep` 保留目录结构，可按下方说明快速获取与复现。
@@ -119,26 +121,29 @@ python preprocess.py
 python preprocess.py --scales 1 2 4 8 16 --quantiles 5 10 20 30 40 50 60 70 80 90 95
 ```
 
-### 4. GPU 多尺度逐帧匹配与原数据记录 (`match.py`)
+### 4. GPU 逐帧匹配与原数据记录 (`match.py`)
 
-采用**两阶段由粗到精方案（支持零成本反色 + 水平镜像 + 连续任意角度旋转 + 断点续跑 + 阈值对比度增强）**：
-1. **Stage 1（全局 GPU 批量 FFT）**：为每个粗角度（默认每 `30°`，12 个角度）× 水平镜像构建三值旋转掩码模板 $T_\theta = W_\theta - 2 B_\theta \in \{-1, 0, +1\}$，单次 `irfft2` 同时求得精确有效区误差（`argmin`）与**零额外 FFT 成本的反色匹配**（`argmax`），跨全部 110 张多尺度金字塔图保留每帧 Top-32 空间多样化候选；
+采用**两阶段由粗到精方案（支持零成本反色 + 水平镜像 + 连续任意角度旋转 + 断点续跑 + 阈值对比度增强）**，默认仅搜索 **`s1`**（实测 `s1` 即可包揽几乎全部最优匹配且耗时砍半），并通过 `--kind` 将 **实拍月表纹理（`color`）** 与 **高程地形（`ldem`）** 严格分开搜索与存放，避免成片画风割裂：
+1. **Stage 1（全局 GPU 批量 FFT）**：为每个粗角度（默认每 `30°`，12 个角度）× 水平镜像构建三值旋转掩码模板 $T_\theta = W_\theta - 2 B_\theta \in \{-1, 0, +1\}$，单次 `irfft2` 同时求得精确有效区误差（`argmin`）与**零额外 FFT 成本的反色匹配**（`argmax`），保留每帧 Top-32 空间多样化候选；
 2. **Stage 2（GPU 连续角度与位置精调）**：利用 `torch.nn.functional.grid_sample` 在原生二值图上对 Top-32 候选做 `±15°` 内 `1°` 细扫与局部平移 × `0.5°` 精调，最终精确回切原图无黑边；
-3. **分块落盘与断点续跑**：每处理 `--chunk-size`（默认 `200`）帧原子写入一次 `matches.json`，支持随时中断后用 `--resume` 接续；
-4. **基于二值化阈值的真实月表增强**：每帧元数据保存精确 `threshold`，`crop_real_lunar_patch()` 默认以该阈值为中心施加纹理保留型幂次 S 曲线（`--real-tone threshold`，`--tone-gamma 0.55`，也可切回 `raw`），让月表在保留环形山细节的同时清晰呈现 Bad Apple!! 剪影。
+3. **分块落盘与断点续跑**：每处理 `--chunk-size`（默认 `200`）帧原子写入一次 `data/moon-chosen/<kind>/matches.json`，支持随时中断后用 `--resume` 接续；
+4. **基于二值化阈值的真实月表增强**：每帧元数据保存精确 `threshold`，`crop_real_lunar_patch()` 默认以该阈值为中心施加纹理保留型幂次 S 曲线（`--real-tone threshold`，`--tone-gamma 0.55`，也可切回 `raw`）。
 
 ```bash
-# 单帧测试（30° 粗搜 -> 0.5° 连续精调，含镜像与反色，并导出阈值增强后的真实月表切片）
-python match.py --frame 01000.png --save-real
+# 仅跑纯实拍月表 (color, s1)，支持断点续跑 -> data/moon-chosen/color/
+python match.py --kind color --all --resume
 
-# 批量匹配全片 6,573 帧（每 200 帧自动保存检查点，中断后直接加 --resume 续跑）
-python match.py --all --resume --chunk-size 200
+# 仅跑纯地形高程 (ldem, s1)，支持断点续跑 -> data/moon-chosen/ldem/
+python match.py --kind ldem --all --resume
 
-# 自定义粗角度步长、候选数或切换原始真实月表色调
-python match.py --frame 01000.png --angle-step 15 --topk 32 --real-tone raw
+# 两者分别独立匹配（--kind both 为默认，互不混排）
+python match.py --kind both --start 1150 --end 1269 --resume
+
+# 如需同时搜索多尺度金字塔，可显式指定 --scales
+python match.py --kind color --scales 1 2 4 8 16 --frame 01000.png
 ```
 
-`data/moon-chosen/matches.json` 为每帧保留了可直接无黑边旋转回切真实月表原图的完整几何与阈值元数据：
+`data/moon-chosen/<kind>/matches.json` 为每帧保留了可直接无黑边旋转回切真实月表原图的完整几何与阈值元数据：
 - `source_map`：`data/moon/lroc_color_poles_8k.tif` 或 `data/moon/ldem_16.tif`
 - `orig_cx`, `orig_cy`, `orig_w`, `orig_h`：原始高分辨率月表图上的精确切片中心与尺寸
 - `angle`, `flip_h`, `inverted`：连续旋转角（度）、水平镜像标志、极性反色标志
@@ -147,17 +152,17 @@ python match.py --frame 01000.png --angle-step 15 --topk 32 --real-tone raw
 
 ### 5. 回切真实月表并合成带音轨视频 (`render.py`)
 
-读取 `data/moon-chosen/matches.json`，直接从原始 NASA 8K 彩色图与高程图无黑边旋转回切每一帧，应用阈值对比度增强，并通过 `ffmpeg`（自动使用系统 `ffmpeg` 或 `imageio_ffmpeg` 内置版本）压制 H.264 MP4 并按帧区间精准对齐 `data/bad-apple.mp4` 原片音轨：
+读取 `data/moon-chosen/<kind>/matches.json`，直接从原始 NASA 8K 彩色图或高程图无黑边旋转回切每一帧，应用阈值对比度增强，并通过 `ffmpeg` 压制 H.264 MP4 并按帧区间精准对齐 `data/bad-apple.mp4` 原片音轨：
 
 ```bash
-# 渲染全屏真实月表版（可加 --hud 叠加实时月球经纬度与准确率信息条）
-python render.py --output output/lunar_bad_apple.mp4 --hud
+# 渲染纯实拍月表版（可加 --hud 叠加实时月球经纬度与准确率）
+python render.py --kind color --hud --output output/lunar_bad_apple_color.mp4
 
-# 渲染三联对比版（原片 | 二值匹配 | 真实月表），支持 --start / --end 指定片段
-python render.py --start 1150 --end 1269 --layout compare --output output/pilot_compare.mp4
+# 渲染纯高程地形版
+python render.py --kind ldem --hud --output output/lunar_bad_apple_ldem.mp4
 
-# 渲染动态色调对比版（原片 | RAW 真实月表 | 阈值增强真实月表）
-python render.py --start 1150 --end 1269 --layout compare-tone --output output/pilot_tone.mp4
+# 渲染三联对比版：原片 | 纯实拍月表 (color) | 纯地形高程 (ldem)
+python render.py --layout compare-kinds --start 1150 --end 1269 --output output/pilot_color_vs_ldem.mp4
 ```
 
 ---
@@ -168,6 +173,6 @@ python render.py --start 1150 --end 1269 --layout compare-tone --output output/p
 - [x] 下载 NASA CGI Moon Kit `lroc_color_poles_8k.tif` 与高程图 `ldem_16.tif` 至 `data/moon/`
 - [x] 编写 `prepare.py`，生成降采样二值化帧至 `data/bad-apple-img/`
 - [x] 编写 `preprocess.py`，构建五级多尺度金字塔并多分位数二值化输出至 `data/moon-processed/{color,ldem}/s*/`
-- [x] 编写 `match.py`，实现 GPU 两阶段多尺度匹配（任意角度旋转、镜像、反色、断点续跑与阈值记录）
-- [x] 编写 `render.py` 并完成 120 帧（`1150~1269`）带音轨样片试行渲染
+- [x] 编写 `match.py`，实现 GPU 两阶段 `s1` 匹配（`color`/`ldem` 严格分离、任意角度旋转、镜像、反色、断点续跑与阈值记录）
+- [x] 编写 `render.py` 并完成 120 帧（`1150~1269`）纯 `color` 与纯 `ldem` 分离带音轨样片渲染
 - [ ] 运行全片 6,573 帧匹配并渲染完整版月球表面 Bad Apple!! 视频

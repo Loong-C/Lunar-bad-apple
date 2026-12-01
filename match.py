@@ -1188,28 +1188,33 @@ def parse_args() -> argparse.Namespace:
         "--output-dir",
         type=Path,
         default=Path("data/moon-chosen"),
-        help="Output directory for matched frames and matches.json (default: data/moon-chosen)",
+        help=(
+            "Root output directory; results are saved under <output-dir>/<kind>/ "
+            "(default: data/moon-chosen)"
+        ),
     )
     parser.add_argument(
         "--meta",
         type=Path,
         default=None,
-        help="Metadata JSON output path (default: <output-dir>/matches.json)",
+        help="Optional custom metadata JSON path (single --kind only; default: <output-dir>/<kind>/matches.json)",
     )
     parser.add_argument(
-        "--kinds",
+        "--kind",
         type=str,
-        nargs="+",
-        choices=("color", "ldem"),
-        default=None,
-        help="Optional subset of lunar map kinds to search (default: both color and ldem)",
+        choices=("color", "ldem", "both"),
+        default="both",
+        help=(
+            "Lunar map kind to match: 'color' (LROC albedo), 'ldem' (LOLA elevation), "
+            "or 'both' (run each separately into <output-dir>/color and <output-dir>/ldem; default: both)"
+        ),
     )
     parser.add_argument(
         "--scales",
         type=int,
         nargs="+",
-        default=None,
-        help="Optional subset of pyramid scales to search, e.g. 1 2 4 8 16 (default: all)",
+        default=[1],
+        help="Pyramid scales to search, e.g. 1 or 1 2 4 8 16 (default: 1 -> s1 only)",
     )
     parser.add_argument(
         "--angle-step",
@@ -1275,8 +1280,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--real-dir",
         type=Path,
-        default=Path("data/moon-chosen/real"),
-        help="Directory for real lunar texture crops when --save-real is set",
+        default=None,
+        help="Directory for real lunar crops when --save-real is set (default: <output-dir>/<kind>/real)",
     )
     parser.add_argument(
         "--real-tone",
@@ -1300,34 +1305,39 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def main() -> None:
-    args = parse_args()
-
-    if args.device == "cuda" or (args.device == "auto" and torch.cuda.is_available()):
-        device = torch.device("cuda")
-        device_name = torch.cuda.get_device_name(0)
-    else:
-        device = torch.device("cpu")
-        device_name = "CPU"
-
-    frame_paths = resolve_frame_paths(args)
-    allowed_kinds = set(args.kinds) if args.kinds else None
-    allowed_scales = set(args.scales) if args.scales else None
-    map_specs = discover_lunar_maps(args.moon_dir, allowed_kinds, allowed_scales)
+def run_matching_for_kind(
+    kind: str,
+    args: argparse.Namespace,
+    device: torch.device,
+    device_name: str,
+    frame_paths: list[Path],
+    manifest_maps: dict[str, dict[str, object]],
+    source_cache: dict[str, tuple[np.ndarray, tuple[int, int]]],
+    source_dims: dict[str, tuple[int, int]],
+    single_kind_mode: bool,
+) -> None:
+    """Run the full two-stage matching pipeline for one isolated lunar map kind."""
+    allowed_scales = set(args.scales) if args.scales else {1}
+    map_specs = discover_lunar_maps(args.moon_dir, {kind}, allowed_scales)
     if not map_specs:
         raise FileNotFoundError(
-            f"No multi-scale binary lunar maps found under {args.moon_dir}. "
-            "Run `python preprocess.py` first."
+            f"No binary lunar maps found for kind='{kind}', scales={sorted(allowed_scales)} "
+            f"under {args.moon_dir}. Run `python preprocess.py` first."
         )
 
-    manifest_maps = load_threshold_manifest(args.moon_dir)
-    if not manifest_maps:
-        print(
-            f"Warning: {args.moon_dir / 'manifest.json'} not found; "
-            "threshold metadata will be null. Run `python preprocess.py` to generate it."
-        )
+    kind_output_dir = args.output_dir / kind
+    meta_path = (
+        args.meta
+        if (args.meta is not None and single_kind_mode)
+        else (kind_output_dir / "matches.json")
+    )
+    real_dir = (
+        args.real_dir
+        if (args.real_dir is not None and single_kind_mode)
+        else (kind_output_dir / "real")
+    )
 
-    meta_path = args.meta if args.meta is not None else (args.output_dir / "matches.json")
+    print(f"\n================ Matching kind: {kind} -> {kind_output_dir} ================")
 
     # Resume support: load previously saved matches and skip already-completed frames
     records_by_frame: dict[str, dict[str, object]] = {}
@@ -1353,18 +1363,17 @@ def main() -> None:
     if args.resume:
         already = len(frame_paths) - len(pending_paths)
         print(
-            f"Resume: {already} frame(s) already matched in {meta_path}, "
+            f"Resume [{kind}]: {already} frame(s) already matched in {meta_path}, "
             f"{len(pending_paths)} remaining."
         )
         if not pending_paths:
-            print("All requested frames are already matched!")
+            print(f"[{kind}] All requested frames are already matched!")
             return
 
     allow_flip = not args.no_flip
     allow_invert = not args.no_invert
     orientations = build_coarse_orientations(args.angle_step, allow_flip)
 
-    # Group lunar maps by (scale, kind), coarse scales first
     by_key: dict[tuple[int, str], list[LunarMapSpec]] = defaultdict(list)
     for spec in map_specs:
         by_key[(spec.scale, spec.kind)].append(spec)
@@ -1378,6 +1387,7 @@ def main() -> None:
 
     config_info: dict[str, object] = {
         "scheme": "A_coarse_fft_plus_continuous_refinement",
+        "map_kind": kind,
         "scales_searched": scales_searched,
         "coarse_angle_step": args.angle_step,
         "fine_angle_step": args.fine_angle_step,
@@ -1391,7 +1401,7 @@ def main() -> None:
     }
 
     print(
-        f"Device: {device_name} | Pending frames: {len(pending_paths)} "
+        f"Device: {device_name} | Kind: {kind} | Pending frames: {len(pending_paths)} "
         f"(chunks={num_chunks}, chunk_size={chunk_size}) | "
         f"Maps: {len(map_specs)} across scales {scales_searched}\n"
         f"Scheme A -> coarse_step={args.angle_step}°, fine_step={args.fine_angle_step}°, "
@@ -1399,12 +1409,9 @@ def main() -> None:
         f"(effective {len(orientations) * (2 if allow_invert else 1)}x coarse poses), topk={args.topk}"
     )
 
-    source_cache = load_source_lunar_maps() if args.save_real else {}
-    source_dims = get_source_dims(source_cache)
     sample_frame = load_binary_uint8(pending_paths[0])
     frame_h, frame_w = sample_frame.shape
 
-    # Cross-chunk hash cache so identical frames appearing in later chunks skip recomputation
     global_hash_cache: dict[str, dict[str, object]] = {}
     if args.resume and records_by_frame:
         for fp in frame_paths:
@@ -1421,16 +1428,14 @@ def main() -> None:
         chunk_paths = pending_paths[c_start : c_start + chunk_size]
         if num_chunks > 1:
             print(
-                f"\n=== Chunk {c_idx + 1}/{num_chunks}: "
+                f"\n=== [{kind}] Chunk {c_idx + 1}/{num_chunks}: "
                 f"{chunk_paths[0].name} .. {chunk_paths[-1].name} ({len(chunk_paths)} frames) ==="
             )
 
-        # Deduplicate frames against both cross-chunk cache and within this chunk
         reused_paths: list[tuple[Path, dict[str, object]]] = []
         compute_paths: list[Path] = []
         compute_digests: list[str] = []
         unique_list: list[np.ndarray] = []
-        unique_digests: list[str] = []
         hash_to_uid: dict[str, int] = {}
         frame_to_unique: list[int] = []
 
@@ -1446,12 +1451,14 @@ def main() -> None:
                 uid = len(unique_list)
                 hash_to_uid[digest] = uid
                 unique_list.append(arr)
-                unique_digests.append(digest)
             compute_paths.append(fp)
             compute_digests.append(digest)
             frame_to_unique.append(uid)
 
-        # Export reused identical frames immediately
+        kind_output_dir.mkdir(parents=True, exist_ok=True)
+        if args.save_real:
+            real_dir.mkdir(parents=True, exist_ok=True)
+
         for fp, cached_rec in reused_paths:
             m_idx = re.search(r"(\d+)", fp.stem)
             rec = dict(cached_rec)
@@ -1459,10 +1466,10 @@ def main() -> None:
             rec["frame_index"] = int(m_idx.group(1)) if m_idx else -1
             records_by_frame[fp.name] = rec
             if not args.no_save_binary:
-                src_bin = args.output_dir / str(cached_rec["frame"])
+                src_bin = kind_output_dir / str(cached_rec["frame"])
                 if src_bin.exists():
                     cv2.imwrite(
-                        str(args.output_dir / fp.name),
+                        str(kind_output_dir / fp.name),
                         cv2.imread(str(src_bin), cv2.IMREAD_GRAYSCALE),
                     )
                 else:
@@ -1477,23 +1484,23 @@ def main() -> None:
                         bool(rec["flip_h"]),
                         bool(rec["inverted"]),
                     )
-                    cv2.imwrite(str(args.output_dir / fp.name), patch * 255)
+                    cv2.imwrite(str(kind_output_dir / fp.name), patch * 255)
             if args.save_real:
                 real_patch = crop_real_lunar_patch(
                     rec, source_cache, tone_mode=args.real_tone, tone_gamma=args.tone_gamma
                 )
-                cv2.imwrite(str(args.real_dir / fp.name), real_patch)
+                cv2.imwrite(str(real_dir / fp.name), real_patch)
 
         chunk_t0 = time.perf_counter()
         if unique_list:
             unique_frames = np.stack(unique_list, axis=0)
             candidate_pools: list[list[Candidate]] = [[] for _ in range(len(unique_list))]
 
-            pbar = tqdm(groups, desc="Stage 1 global FFT", unit="group")
-            for (scale, kind), group_specs in pbar:
+            pbar = tqdm(groups, desc=f"Stage 1 [{kind}] FFT", unit="group")
+            for (scale, g_kind), group_specs in pbar:
                 coarse_factor = 1 if (scale != 1 or args.s1_exact) else 2
                 pbar.set_postfix_str(
-                    f"{kind}/s{scale} ({len(group_specs)} maps, c={coarse_factor})"
+                    f"{g_kind}/s{scale} ({len(group_specs)} maps, c={coarse_factor})"
                 )
                 stage1_search_group(
                     group_specs=group_specs,
@@ -1530,10 +1537,10 @@ def main() -> None:
                 manifest_maps=manifest_maps,
                 source_dims=source_dims,
                 source_cache=source_cache,
-                output_dir=args.output_dir,
+                output_dir=kind_output_dir,
                 save_binary=not args.no_save_binary,
                 save_real=args.save_real,
-                real_dir=args.real_dir,
+                real_dir=real_dir,
                 real_tone=args.real_tone,
                 tone_gamma=args.tone_gamma,
             )
@@ -1561,14 +1568,14 @@ def main() -> None:
         if num_chunks > 1:
             chunk_accs = [float(records_by_frame[p.name]["accuracy"]) for p in chunk_paths]
             print(
-                f"Checkpoint saved ({len(all_records)} total frames in {meta_path}) | "
+                f"Checkpoint [{kind}] saved ({len(all_records)} total frames in {meta_path}) | "
                 f"chunk mean acc={np.mean(chunk_accs) * 100:.2f}%"
             )
 
     run_elapsed = time.perf_counter() - run_t0
     accs = [float(r["accuracy"]) for r in all_records]
     print(
-        f"Done in {run_elapsed:.2f}s (total accumulated: {cum_elapsed:.2f}s, "
+        f"[{kind}] Done in {run_elapsed:.2f}s (total accumulated: {cum_elapsed:.2f}s, "
         f"Stage1={cum_stage1:.2f}s, Stage2={cum_stage2:.2f}s)! "
         f"Mean accuracy: {np.mean(accs) * 100:.2f}% "
         f"(min={np.min(accs) * 100:.2f}%, max={np.max(accs) * 100:.2f}%)"
@@ -1576,7 +1583,7 @@ def main() -> None:
     if len(frame_paths) == 1 and frame_paths[0].name in records_by_frame:
         r = records_by_frame[frame_paths[0].name]
         print(
-            f"Best match for {r['frame']}: {r['binary_map']} (threshold={r['threshold']}) "
+            f"Best [{kind}] match for {r['frame']}: {r['binary_map']} (threshold={r['threshold']}) "
             f"@ center=({r['cx']}, {r['cy']}), angle={r['angle']}°, "
             f"flip_h={r['flip_h']}, inverted={r['inverted']} -> "
             f"source {r['source_map']} center=({r['orig_cx']}, {r['orig_cy']}), "
@@ -1584,15 +1591,58 @@ def main() -> None:
             f"error={r['error']}/{r['total_pixels']} (acc={float(r['accuracy']) * 100:.2f}%)"
         )
         if args.save_preview is not None and not args.no_save_binary:
+            prev_path = (
+                args.save_preview
+                if single_kind_mode
+                else args.save_preview.with_stem(f"{args.save_preview.stem}_{kind}")
+            )
             save_comparison_preview(
                 frame_path=frame_paths[0],
                 record=r,
-                binary_moon_path=args.output_dir / str(r["frame"]),
-                preview_path=args.save_preview,
+                binary_moon_path=kind_output_dir / str(r["frame"]),
+                preview_path=prev_path,
                 tone_gamma=args.tone_gamma,
             )
-            print(f"Saved 5-panel preview to {args.save_preview}")
+            print(f"Saved 5-panel preview to {prev_path}")
     print(f"Metadata saved to {meta_path}")
+
+
+def main() -> None:
+    args = parse_args()
+
+    if args.device == "cuda" or (args.device == "auto" and torch.cuda.is_available()):
+        device = torch.device("cuda")
+        device_name = torch.cuda.get_device_name(0)
+    else:
+        device = torch.device("cpu")
+        device_name = "CPU"
+
+    frame_paths = resolve_frame_paths(args)
+    manifest_maps = load_threshold_manifest(args.moon_dir)
+    if not manifest_maps:
+        print(
+            f"Warning: {args.moon_dir / 'manifest.json'} not found; "
+            "threshold metadata will be null. Run `python preprocess.py` to generate it."
+        )
+
+    kinds_to_run = ["color", "ldem"] if args.kind == "both" else [args.kind]
+    single_kind_mode = len(kinds_to_run) == 1
+
+    source_cache = load_source_lunar_maps() if args.save_real else {}
+    source_dims = get_source_dims(source_cache)
+
+    for kind in kinds_to_run:
+        run_matching_for_kind(
+            kind=kind,
+            args=args,
+            device=device,
+            device_name=device_name,
+            frame_paths=frame_paths,
+            manifest_maps=manifest_maps,
+            source_cache=source_cache,
+            source_dims=source_dims,
+            single_kind_mode=single_kind_mode,
+        )
 
 
 if __name__ == "__main__":

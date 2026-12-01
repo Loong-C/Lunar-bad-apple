@@ -239,27 +239,106 @@ def build_frame_image(
     raise ValueError(f"Unsupported layout: {layout}")
 
 
+def build_compare_kinds_frame(
+    rec_color: dict[str, object],
+    rec_ldem: dict[str, object],
+    panel_size: tuple[int, int],
+    source_cache: dict[str, tuple[np.ndarray, tuple[int, int]]],
+    frames_dir: Path,
+    real_tone: str,
+    tone_gamma: float,
+    hud: bool,
+) -> np.ndarray:
+    """Render 3-panel comparison: Bad Apple!! | Pure Color Moon | Pure LDEM Moon."""
+    frame_name = str(rec_color["frame"])
+    target_path = frames_dir / frame_name
+    target_gray = cv2.imread(str(target_path), cv2.IMREAD_GRAYSCALE)
+    if target_gray is None:
+        raise FileNotFoundError(f"Target frame not found: {target_path}")
+    target_bgr = to_bgr(
+        cv2.resize(target_gray, panel_size, interpolation=cv2.INTER_NEAREST)
+    )
+
+    color_bgr = to_bgr(
+        match.crop_real_lunar_patch(
+            rec_color,
+            source_cache,
+            out_size=panel_size,
+            tone_mode=real_tone,
+            tone_gamma=tone_gamma,
+        )
+    )
+    ldem_bgr = to_bgr(
+        match.crop_real_lunar_patch(
+            rec_ldem,
+            source_cache,
+            out_size=panel_size,
+            tone_mode=real_tone,
+            tone_gamma=tone_gamma,
+        )
+    )
+    if hud:
+        color_bgr = draw_hud(color_bgr, rec_color)
+        ldem_bgr = draw_hud(ldem_bgr, rec_ldem)
+
+    def _fmt_label(prefix: str, rec: dict[str, object]) -> str:
+        acc = float(rec["accuracy"]) * 100.0
+        tags = [f"{float(rec['angle']):.0f}deg"]
+        if rec.get("flip_h"):
+            tags.append("F")
+        if rec.get("inverted"):
+            tags.append("I")
+        return f"{prefix} ({rec['quantile']}, {','.join(tags)}, {acc:.1f}%)"
+
+    sep = np.full((panel_size[1] + 28, 4, 3), 45, dtype=np.uint8)
+    p1 = make_labeled_panel(target_bgr, f"Bad Apple!! ({frame_name})")
+    p2 = make_labeled_panel(color_bgr, _fmt_label("Color LROC", rec_color))
+    p3 = make_labeled_panel(ldem_bgr, _fmt_label("LDEM LOLA", rec_ldem))
+    return np.concatenate([p1, sep, p2, sep, p3], axis=1)
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Render Lunar Bad Apple!! MP4 video from matches.json and real NASA lunar maps."
     )
     parser.add_argument(
+        "--kind",
+        choices=("color", "ldem"),
+        default="color",
+        help="Lunar map kind for single-kind layouts (default: color)",
+    )
+    parser.add_argument(
         "--meta",
         type=Path,
-        default=Path("data/moon-chosen/matches.json"),
-        help="Path to match metadata JSON (default: data/moon-chosen/matches.json)",
+        default=None,
+        help="Path to match metadata JSON (default: data/moon-chosen/<kind>/matches.json)",
+    )
+    parser.add_argument(
+        "--color-meta",
+        type=Path,
+        default=Path("data/moon-chosen/color/matches.json"),
+        help="Color metadata JSON for --layout compare-kinds",
+    )
+    parser.add_argument(
+        "--ldem-meta",
+        type=Path,
+        default=Path("data/moon-chosen/ldem/matches.json"),
+        help="LDEM metadata JSON for --layout compare-kinds",
     )
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path("output/lunar_bad_apple.mp4"),
-        help="Output MP4 file path (default: output/lunar_bad_apple.mp4)",
+        default=None,
+        help="Output MP4 path (default: output/lunar_bad_apple_<kind>.mp4 or compare_kinds.mp4)",
     )
     parser.add_argument(
         "--layout",
-        choices=("real", "compare", "compare-tone"),
+        choices=("real", "compare", "compare-tone", "compare-kinds"),
         default="real",
-        help="Video layout: 'real' (full lunar), 'compare' (3-panel), 'compare-tone' (raw vs threshold)",
+        help=(
+            "Video layout: 'real' (full lunar), 'compare' (Target|Binary|Real), "
+            "'compare-tone' (Target|Raw|Threshold), 'compare-kinds' (Target|Color|LDEM)"
+        ),
     )
     parser.add_argument(
         "--start",
@@ -328,8 +407,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--binary-dir",
         type=Path,
-        default=Path("data/moon-chosen"),
-        help="Matched binary frames directory (default: data/moon-chosen)",
+        default=None,
+        help="Matched binary frames directory (default: data/moon-chosen/<kind>)",
     )
     parser.add_argument(
         "--crf",
@@ -340,55 +419,113 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _load_filtered_records(
+    meta_path: Path, start: int | None, end: int | None
+) -> list[dict[str, object]]:
+    if not meta_path.exists():
+        raise FileNotFoundError(f"Metadata file not found: {meta_path}")
+    data = json.loads(meta_path.read_text(encoding="utf-8"))
+    recs: list[dict[str, object]] = list(data.get("matches", []))
+    recs.sort(key=lambda r: int(r["frame_index"]))
+    if start is not None:
+        recs = [r for r in recs if int(r["frame_index"]) >= start]
+    if end is not None:
+        recs = [r for r in recs if int(r["frame_index"]) <= end]
+    return recs
+
+
 def main() -> None:
     args = parse_args()
-    if not args.meta.exists():
-        raise FileNotFoundError(f"Metadata file not found: {args.meta}")
-
-    data = json.loads(args.meta.read_text(encoding="utf-8"))
-    records: list[dict[str, object]] = list(data.get("matches", []))
-    records.sort(key=lambda r: int(r["frame_index"]))
-
-    if args.start is not None:
-        records = [r for r in records if int(r["frame_index"]) >= args.start]
-    if args.end is not None:
-        records = [r for r in records if int(r["frame_index"]) <= args.end]
-    if not records:
-        raise ValueError("No matched frames found for the requested frame range.")
 
     if args.width is None or args.height is None:
         panel_w, panel_h = (512, 384) if args.layout == "real" else (384, 288)
     else:
         panel_w, panel_h = args.width, args.height
 
-    print(f"Loading high-resolution NASA lunar source maps...")
+    if args.layout == "compare-kinds":
+        output_path = (
+            args.output
+            if args.output is not None
+            else Path("output/lunar_bad_apple_compare_kinds.mp4")
+        )
+        color_recs = _load_filtered_records(args.color_meta, args.start, args.end)
+        ldem_recs = _load_filtered_records(args.ldem_meta, args.start, args.end)
+        ldem_by_frame = {str(r["frame"]): r for r in ldem_recs}
+        paired = [
+            (rc, ldem_by_frame[str(rc["frame"])])
+            for rc in color_recs
+            if str(rc["frame"]) in ldem_by_frame
+        ]
+        if not paired:
+            raise ValueError(
+                "No overlapping matched frames found between --color-meta and --ldem-meta."
+            )
+        num_frames = len(paired)
+        first_idx = int(paired[0][0]["frame_index"])
+        last_idx = int(paired[-1][0]["frame_index"])
+    else:
+        meta_path = (
+            args.meta
+            if args.meta is not None
+            else Path("data/moon-chosen") / args.kind / "matches.json"
+        )
+        binary_dir = (
+            args.binary_dir
+            if args.binary_dir is not None
+            else Path("data/moon-chosen") / args.kind
+        )
+        output_path = (
+            args.output
+            if args.output is not None
+            else Path(f"output/lunar_bad_apple_{args.kind}.mp4")
+        )
+        records = _load_filtered_records(meta_path, args.start, args.end)
+        if not records:
+            raise ValueError("No matched frames found for the requested frame range.")
+        num_frames = len(records)
+        first_idx = int(records[0]["frame_index"])
+        last_idx = int(records[-1]["frame_index"])
+
+    print("Loading high-resolution NASA lunar source maps...")
     source_cache = match.load_source_lunar_maps()
 
-    # Probe exact output frame dimensions (ensure even width/height for yuv420p H.264)
-    first_frame = build_frame_image(
-        records[0],
-        layout=args.layout,
-        panel_size=(panel_w, panel_h),
-        source_cache=source_cache,
-        frames_dir=args.frames_dir,
-        binary_dir=args.binary_dir,
-        real_tone=args.real_tone,
-        tone_gamma=args.tone_gamma,
-        hud=args.hud,
-    )
+    def render_index(i: int) -> np.ndarray:
+        if args.layout == "compare-kinds":
+            rc, rl = paired[i]
+            return build_compare_kinds_frame(
+                rc,
+                rl,
+                panel_size=(panel_w, panel_h),
+                source_cache=source_cache,
+                frames_dir=args.frames_dir,
+                real_tone=args.real_tone,
+                tone_gamma=args.tone_gamma,
+                hud=args.hud,
+            )
+        return build_frame_image(
+            records[i],
+            layout=args.layout,
+            panel_size=(panel_w, panel_h),
+            source_cache=source_cache,
+            frames_dir=args.frames_dir,
+            binary_dir=binary_dir,
+            real_tone=args.real_tone,
+            tone_gamma=args.tone_gamma,
+            hud=args.hud,
+        )
+
+    first_frame = render_index(0)
     out_h, out_w = first_frame.shape[:2]
     pad_w = out_w % 2
     pad_h = out_h % 2
     enc_w = out_w + pad_w
     enc_h = out_h + pad_h
 
-    args.output.parent.mkdir(parents=True, exist_ok=True)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     ffmpeg_exe = find_ffmpeg()
 
-    first_idx = int(records[0]["frame_index"])
-    last_idx = int(records[-1]["frame_index"])
     start_sec = max(0.0, (first_idx - 1) / args.fps)
-    dur_sec = len(records) / args.fps
+    dur_sec = num_frames / args.fps
     use_audio = (
         not args.no_audio
         and ffmpeg_exe is not None
@@ -396,8 +533,8 @@ def main() -> None:
     )
 
     print(
-        f"Rendering {len(records)} frames (#{first_idx:05d}..#{last_idx:05d}, "
-        f"{dur_sec:.2f}s @ {args.fps:.2f} fps) -> {args.output} "
+        f"Rendering {num_frames} frames (#{first_idx:05d}..#{last_idx:05d}, "
+        f"{dur_sec:.2f}s @ {args.fps:.2f} fps) -> {output_path} "
         f"({enc_w}x{enc_h}, layout={args.layout}, tone={args.real_tone}, "
         f"audio={'yes' if use_audio else 'no'})"
     )
@@ -453,29 +590,15 @@ def main() -> None:
                 "medium",
                 "-movflags",
                 "+faststart",
-                str(args.output),
+                str(output_path),
             ]
         )
 
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
         assert proc.stdin is not None
         try:
-            for i, rec in enumerate(tqdm(records, desc="Encoding video", unit="frame")):
-                frame = (
-                    first_frame
-                    if i == 0
-                    else build_frame_image(
-                        rec,
-                        layout=args.layout,
-                        panel_size=(panel_w, panel_h),
-                        source_cache=source_cache,
-                        frames_dir=args.frames_dir,
-                        binary_dir=args.binary_dir,
-                        real_tone=args.real_tone,
-                        tone_gamma=args.tone_gamma,
-                        hud=args.hud,
-                    )
-                )
+            for i in tqdm(range(num_frames), desc="Encoding video", unit="frame"):
+                frame = first_frame if i == 0 else render_index(i)
                 if pad_w or pad_h:
                     frame = cv2.copyMakeBorder(
                         frame, 0, pad_h, 0, pad_w, cv2.BORDER_CONSTANT, value=(0, 0, 0)
@@ -488,26 +611,12 @@ def main() -> None:
             raise RuntimeError(f"ffmpeg exited with code {ret}")
     else:
         fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-        writer = cv2.VideoWriter(str(args.output), fourcc, args.fps, (enc_w, enc_h))
+        writer = cv2.VideoWriter(str(output_path), fourcc, args.fps, (enc_w, enc_h))
         if not writer.isOpened():
-            raise RuntimeError(f"Failed to open VideoWriter for {args.output}")
+            raise RuntimeError(f"Failed to open VideoWriter for {output_path}")
         try:
-            for i, rec in enumerate(tqdm(records, desc="Encoding video", unit="frame")):
-                frame = (
-                    first_frame
-                    if i == 0
-                    else build_frame_image(
-                        rec,
-                        layout=args.layout,
-                        panel_size=(panel_w, panel_h),
-                        source_cache=source_cache,
-                        frames_dir=args.frames_dir,
-                        binary_dir=args.binary_dir,
-                        real_tone=args.real_tone,
-                        tone_gamma=args.tone_gamma,
-                        hud=args.hud,
-                    )
-                )
+            for i in tqdm(range(num_frames), desc="Encoding video", unit="frame"):
+                frame = first_frame if i == 0 else render_index(i)
                 if pad_w or pad_h:
                     frame = cv2.copyMakeBorder(
                         frame, 0, pad_h, 0, pad_w, cv2.BORDER_CONSTANT, value=(0, 0, 0)
@@ -516,12 +625,20 @@ def main() -> None:
         finally:
             writer.release()
 
-    size_mib = args.output.stat().st_size / (1024 * 1024)
-    accs = [float(r["accuracy"]) for r in records]
-    print(
-        f"Done! Saved {args.output} ({size_mib:.2f} MiB) | "
-        f"mean acc={np.mean(accs) * 100:.2f}% (min={np.min(accs) * 100:.2f}%, max={np.max(accs) * 100:.2f}%)"
-    )
+    size_mib = output_path.stat().st_size / (1024 * 1024)
+    if args.layout == "compare-kinds":
+        c_acc = np.mean([float(rc["accuracy"]) for rc, _ in paired]) * 100.0
+        l_acc = np.mean([float(rl["accuracy"]) for _, rl in paired]) * 100.0
+        print(
+            f"Done! Saved {output_path} ({size_mib:.2f} MiB) | "
+            f"color mean acc={c_acc:.2f}%, ldem mean acc={l_acc:.2f}%"
+        )
+    else:
+        accs = [float(r["accuracy"]) for r in records]
+        print(
+            f"Done! Saved {output_path} ({size_mib:.2f} MiB) | "
+            f"mean acc={np.mean(accs) * 100:.2f}% (min={np.min(accs) * 100:.2f}%, max={np.max(accs) * 100:.2f}%)"
+        )
 
 
 if __name__ == "__main__":

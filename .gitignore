@@ -21,8 +21,12 @@ data/moon-processed/ldem/*
 !data/moon-processed/ldem/.gitkeep
 data/moon-processed/*.png
 data/moon-processed/manifest.json
-data/moon-chosen/*
-!data/moon-chosen/.gitkeep
+data/moon-chosen/color/*
+!data/moon-chosen/color/.gitkeep
+data/moon-chosen/ldem/*
+!data/moon-chosen/ldem/.gitkeep
+data/moon-chosen/*.png
+data/moon-chosen/*.json
 output/*
 !output/.gitkeep
 
