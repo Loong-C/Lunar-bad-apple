@@ -30,6 +30,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
+from datetime import datetime
 from pathlib import Path
 
 import cv2
@@ -116,6 +118,9 @@ def build_pyramid_for_map(
             old_png.unlink()
 
         thresholds = np.nanpercentile(level_scalar, quantiles)
+        level_min = float(np.nanmin(level_scalar))
+        level_max = float(np.nanmax(level_scalar))
+        level_std = float(np.nanstd(level_scalar))
         valid_mask = (
             ~np.isnan(level_scalar)
             if np.issubdtype(level_scalar.dtype, np.floating)
@@ -138,14 +143,20 @@ def build_pyramid_for_map(
             results.append(
                 {
                     "kind": kind,
+                    "source_map": image_path.as_posix(),
+                    "binary_map": out_path.as_posix(),
                     "scale": int(scale),
                     "quantile": float(q),
+                    "quantile_tag": tag,
                     "threshold": float(thresh),
-                    "white_ratio": white_ratio,
+                    "unit": "gray_uint8" if kind == "color" else "elevation_km",
+                    "level_min": level_min,
+                    "level_max": level_max,
+                    "level_std": level_std,
+                    "white_ratio": round(white_ratio, 6),
                     "width": width,
                     "height": height,
-                    "size_mib": size_mib,
-                    "path": str(out_path),
+                    "size_mib": round(size_mib, 4),
                 }
             )
         level_mib = sum(
@@ -240,11 +251,24 @@ def main() -> None:
         png_compression=args.compression,
     )
 
-    total_files = len(color_results) + len(ldem_results)
-    total_mib = sum(r["size_mib"] for r in color_results + ldem_results)
+    all_results = color_results + ldem_results
+    manifest_path = args.output / "manifest.json"
+    manifest = {
+        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "scales": scales,
+        "quantiles": quantiles,
+        "maps": {r["binary_map"]: r for r in all_results},
+    }
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+
+    total_files = len(all_results)
+    total_mib = sum(float(r["size_mib"]) for r in all_results)
     print(
         f"Done! Generated {total_files} binary pyramid maps across scales {scales} "
-        f"({total_mib:.2f} MiB total) under {args.output}"
+        f"({total_mib:.2f} MiB total) under {args.output}\n"
+        f"Saved threshold manifest to {manifest_path}"
     )
 
 

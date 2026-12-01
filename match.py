@@ -42,6 +42,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
 import time
 from collections import Counter, defaultdict
@@ -734,6 +735,16 @@ def stage2_refine_candidates(
     return out
 
 
+def load_threshold_manifest(moon_dir: Path) -> dict[str, dict[str, object]]:
+    """Load per-map binarization thresholds saved by ``preprocess.py`` (if present)."""
+    manifest_path = moon_dir / "manifest.json"
+    if not manifest_path.exists():
+        return {}
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    maps = data.get("maps", {})
+    return maps if isinstance(maps, dict) else {}
+
+
 def load_source_lunar_maps() -> dict[str, tuple[np.ndarray, tuple[int, int]]]:
     """Load real high-resolution lunar source maps and return (array, (W, H))."""
     loaded: dict[str, tuple[np.ndarray, tuple[int, int]]] = {}
@@ -751,16 +762,67 @@ def load_source_lunar_maps() -> dict[str, tuple[np.ndarray, tuple[int, int]]]:
     return loaded
 
 
+def get_source_dims(
+    source_cache: dict[str, tuple[np.ndarray, tuple[int, int]]],
+) -> dict[str, tuple[int, int]]:
+    """Return native (width, height) of each source lunar map without full load if cached."""
+    dims: dict[str, tuple[int, int]] = {}
+    for kind, src_path in SOURCE_MAPS.items():
+        if kind in source_cache:
+            dims[kind] = source_cache[kind][1]
+        elif src_path.exists():
+            from PIL import Image
+
+            Image.MAX_IMAGE_PIXELS = None
+            with Image.open(src_path) as im:
+                dims[kind] = (int(im.size[0]), int(im.size[1]))
+    return dims
+
+
+def apply_threshold_tone_curve(
+    scalar: np.ndarray,
+    threshold: float,
+    gamma: float = 0.55,
+    min_span: float = 1e-3,
+) -> np.ndarray:
+    """Enhance contrast around ``threshold`` (-> 128) while preserving terrain texture.
+
+    Maps values below ``threshold`` smoothly into ``[0, 128)`` and values above
+    ``threshold`` into ``[128, 255]`` using a symmetric power S-curve:
+        y = 0.5 + 0.5 * sign(u) * |u|^gamma
+    so crater/mare shading remains rich while the Bad Apple!! silhouette pops.
+    """
+    arr = scalar.astype(np.float32, copy=False)
+    p_low = float(np.nanpercentile(arr, 1.0))
+    p_high = float(np.nanpercentile(arr, 99.0))
+    span_total = max(p_high - p_low, min_span)
+    r_neg = max(threshold - p_low, 0.25 * span_total, min_span)
+    r_pos = max(p_high - threshold, 0.25 * span_total, min_span)
+
+    diff = arr - float(threshold)
+    u = np.where(diff < 0.0, diff / r_neg, diff / r_pos)
+    u = np.clip(u, -1.0, 1.0)
+    y = 0.5 + 0.5 * np.sign(u) * (np.abs(u) ** float(gamma))
+    return np.clip(y * 255.0, 0.0, 255.0).astype(np.uint8)
+
+
 def crop_real_lunar_patch(
-    record: dict[str, int | float | str | bool],
+    record: dict[str, object],
     source_cache: dict[str, tuple[np.ndarray, tuple[int, int]]],
     out_size: tuple[int, int] | None = None,
+    tone_mode: str = "threshold",
+    tone_gamma: float = 0.55,
 ) -> np.ndarray:
     """Cut the matched rotated/mirrored/inverted region from the real high-res lunar map.
 
-    Uses the exact same canonical affine transform as matching, with a tight
-    ROI extraction so arbitrary rotation on an 8K map takes < 1 ms and produces
-    zero black borders.
+    Args:
+        record: Frame match metadata dict from ``matches.json``.
+        source_cache: Loaded source lunar maps from ``load_source_lunar_maps()``.
+        out_size: Optional ``(width, height)`` to resize the output patch.
+        tone_mode: ``"threshold"`` centers a texture-preserving S-curve around
+            ``record["threshold"]`` so the silhouette stays legible on real lunar
+            terrain; ``"raw"`` keeps original color / min-max normalized elevation.
+        tone_gamma: Exponent (<1 boosts separation near threshold; default 0.55).
     """
     kind = str(record["map_kind"])
     src, (W, H) = source_cache[kind]
@@ -772,6 +834,8 @@ def crop_real_lunar_patch(
     angle = float(record["angle"])
     flip_h = bool(record["flip_h"])
     inverted = bool(record["inverted"])
+    thresh_val = record.get("threshold")
+    use_threshold = tone_mode == "threshold" and thresh_val is not None
 
     rx, ry = rotated_half_extents(orig_w, orig_h, angle)
     x0 = max(0, int(math.floor(orig_cx - rx)) - 4)
@@ -793,15 +857,29 @@ def crop_real_lunar_patch(
     )
 
     if kind == "ldem":
-        p_min = float(np.nanmin(warped))
-        p_max = float(np.nanmax(warped))
-        if p_max - p_min > 1e-6:
-            norm = (warped - p_min) / (p_max - p_min) * 255.0
+        if use_threshold:
+            patch_vis = apply_threshold_tone_curve(
+                warped, float(thresh_val), gamma=tone_gamma, min_span=0.15
+            )
         else:
-            norm = np.zeros_like(warped, dtype=np.float32)
-        patch_vis = np.clip(norm, 0, 255).astype(np.uint8)
+            p_min = float(np.nanmin(warped))
+            p_max = float(np.nanmax(warped))
+            if p_max - p_min > 1e-6:
+                norm = (warped - p_min) / (p_max - p_min) * 255.0
+            else:
+                norm = np.zeros_like(warped, dtype=np.float32)
+            patch_vis = np.clip(norm, 0, 255).astype(np.uint8)
     else:
-        patch_vis = np.clip(warped, 0, 255).astype(np.uint8)
+        patch_bgr = np.clip(warped, 0, 255).astype(np.uint8)
+        if use_threshold:
+            ycrcb = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2YCrCb)
+            y_enh = apply_threshold_tone_curve(
+                ycrcb[:, :, 0], float(thresh_val), gamma=tone_gamma, min_span=8.0
+            )
+            ycrcb[:, :, 0] = y_enh
+            patch_vis = cv2.cvtColor(ycrcb, cv2.COLOR_YCrCb2BGR)
+        else:
+            patch_vis = patch_bgr
 
     if inverted:
         patch_vis = 255 - patch_vis
@@ -815,23 +893,22 @@ def crop_real_lunar_patch(
     return patch_vis
 
 
-def verify_and_export(
+def verify_chunk_records(
     frame_paths: list[Path],
     frame_to_unique: list[int],
     unique_frames: np.ndarray,
     refined_results: list[tuple[LunarMapSpec, float, float, float, bool, bool, int]],
+    manifest_maps: dict[str, dict[str, object]],
+    source_dims: dict[str, tuple[int, int]],
+    source_cache: dict[str, tuple[np.ndarray, tuple[int, int]]],
     output_dir: Path,
-    meta_path: Path,
     save_binary: bool,
     save_real: bool,
     real_dir: Path,
-    elapsed_sec: float,
-    stage1_sec: float,
-    stage2_sec: float,
-    device_name: str,
-    config_info: dict[str, object],
-) -> list[dict[str, int | float | str | bool]]:
-    """Verify exact OpenCV warpAffine binary patches, export PNGs & matches.json."""
+    real_tone: str,
+    tone_gamma: float,
+) -> list[dict[str, object]]:
+    """Verify exact OpenCV warpAffine binary patches for one chunk and export PNGs."""
     output_dir.mkdir(parents=True, exist_ok=True)
     if save_real:
         real_dir.mkdir(parents=True, exist_ok=True)
@@ -839,7 +916,6 @@ def verify_and_export(
     _, h, w = unique_frames.shape
     total_pixels = h * w
 
-    # Group by winning binary map so each winning PNG is read once
     map_to_uids: dict[Path, list[int]] = defaultdict(list)
     for uid, (spec, *_) in enumerate(refined_results):
         map_to_uids[spec.binary_path].append(uid)
@@ -858,19 +934,7 @@ def verify_and_export(
             if save_binary:
                 winning_patches[uid] = patch * 255
 
-    source_cache = load_source_lunar_maps() if save_real else {}
-    source_dims: dict[str, tuple[int, int]] = {}
-    for kind, src_path in SOURCE_MAPS.items():
-        if kind in source_cache:
-            source_dims[kind] = source_cache[kind][1]
-        elif src_path.exists():
-            from PIL import Image
-
-            Image.MAX_IMAGE_PIXELS = None
-            with Image.open(src_path) as im:
-                source_dims[kind] = (int(im.size[0]), int(im.size[1]))
-
-    records: list[dict[str, int | float | str | bool]] = []
+    records: list[dict[str, object]] = []
     for frame_path, uid in zip(frame_paths, frame_to_unique):
         spec, cx, cy, angle, flip_h, inverted, _ = refined_results[uid]
         scale = spec.scale
@@ -878,7 +942,6 @@ def verify_and_export(
         acc = 1.0 - err / total_pixels
         orig_map_w, orig_map_h = source_dims.get(spec.kind, (0, 0))
 
-        # Exact pixel-center mapping from downscale level `scale` to native TIFF
         orig_cx = (cx + 0.5) * scale - 0.5
         orig_cy = (cy + 0.5) * scale - 0.5
         orig_w = w * scale
@@ -887,13 +950,22 @@ def verify_and_export(
         m_idx = re.search(r"(\d+)", frame_path.stem)
         frame_index = int(m_idx.group(1)) if m_idx else -1
 
-        rec: dict[str, int | float | str | bool] = {
+        bin_key = spec.binary_path.as_posix()
+        manifest_entry = manifest_maps.get(bin_key, {})
+        threshold = manifest_entry.get("threshold")
+        threshold_unit = manifest_entry.get(
+            "unit", "gray_uint8" if spec.kind == "color" else "elevation_km"
+        )
+
+        rec: dict[str, object] = {
             "frame": frame_path.name,
             "frame_index": frame_index,
             "map_kind": spec.kind,
             "source_map": spec.source_path.as_posix(),
-            "binary_map": spec.binary_path.as_posix(),
+            "binary_map": bin_key,
             "quantile": spec.quantile,
+            "threshold": round(float(threshold), 6) if threshold is not None else None,
+            "threshold_unit": threshold_unit,
             "scale": scale,
             "cx": round(cx, 3),
             "cy": round(cy, 3),
@@ -918,9 +990,27 @@ def verify_and_export(
             cv2.imwrite(str(output_dir / frame_path.name), winning_patches[uid])
 
         if save_real:
-            real_patch = crop_real_lunar_patch(rec, source_cache)
+            real_patch = crop_real_lunar_patch(
+                rec, source_cache, tone_mode=real_tone, tone_gamma=tone_gamma
+            )
             cv2.imwrite(str(real_dir / frame_path.name), real_patch)
 
+    return records
+
+
+def save_matches_atomic(
+    records_by_frame: dict[str, dict[str, object]],
+    meta_path: Path,
+    frame_size: tuple[int, int],
+    source_dims: dict[str, tuple[int, int]],
+    device_name: str,
+    config_info: dict[str, object],
+    elapsed_sec: float,
+    stage1_sec: float,
+    stage2_sec: float,
+) -> list[dict[str, object]]:
+    """Atomically write sorted match records and summary to ``meta_path``."""
+    records = [records_by_frame[k] for k in sorted(records_by_frame.keys())]
     accs = [float(r["accuracy"]) for r in records]
     scale_counts = Counter(int(r["scale"]) for r in records)
     kind_counts = Counter(str(r["map_kind"]) for r in records)
@@ -931,7 +1021,7 @@ def verify_and_export(
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "device": device_name,
         "config": config_info,
-        "frame_size": {"width": w, "height": h},
+        "frame_size": {"width": frame_size[0], "height": frame_size[1]},
         "sources": {
             k: {
                 "path": p.as_posix(),
@@ -942,10 +1032,9 @@ def verify_and_export(
         },
         "summary": {
             "num_frames": len(records),
-            "unique_frames": len(refined_results),
-            "mean_accuracy": round(float(np.mean(accs)), 6),
-            "min_accuracy": round(float(np.min(accs)), 6),
-            "max_accuracy": round(float(np.max(accs)), 6),
+            "mean_accuracy": round(float(np.mean(accs)), 6) if accs else 0.0,
+            "min_accuracy": round(float(np.min(accs)), 6) if accs else 0.0,
+            "max_accuracy": round(float(np.max(accs)), 6) if accs else 0.0,
             "scale_distribution": {f"s{k}": v for k, v in sorted(scale_counts.items())},
             "kind_distribution": dict(sorted(kind_counts.items())),
             "flipped_frames": flip_count,
@@ -958,19 +1047,22 @@ def verify_and_export(
     }
 
     meta_path.parent.mkdir(parents=True, exist_ok=True)
-    meta_path.write_text(
+    tmp_path = meta_path.with_name(meta_path.name + ".tmp")
+    tmp_path.write_text(
         json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
     )
+    os.replace(tmp_path, meta_path)
     return records
 
 
 def save_comparison_preview(
     frame_path: Path,
-    record: dict[str, int | float | str | bool],
+    record: dict[str, object],
     binary_moon_path: Path,
     preview_path: Path,
+    tone_gamma: float = 0.55,
 ) -> None:
-    """Save a 4-panel visual comparison: Target | Binary Moon | Real Moon | Difference."""
+    """Save a 5-panel comparison: Target | Binary | Real (raw) | Real (threshold) | Diff."""
     import matplotlib
 
     matplotlib.use("Agg")
@@ -981,11 +1073,16 @@ def save_comparison_preview(
     diff = (target != binary_moon).astype(np.uint8)
 
     source_cache = load_source_lunar_maps()
-    real_patch = crop_real_lunar_patch(record, source_cache)
-    if real_patch.ndim == 3:
-        real_vis = cv2.cvtColor(real_patch, cv2.COLOR_BGR2RGB)
+    real_raw = crop_real_lunar_patch(record, source_cache, tone_mode="raw")
+    real_thr = crop_real_lunar_patch(
+        record, source_cache, tone_mode="threshold", tone_gamma=tone_gamma
+    )
+    if real_raw.ndim == 3:
+        real_raw_vis = cv2.cvtColor(real_raw, cv2.COLOR_BGR2RGB)
+        real_thr_vis = cv2.cvtColor(real_thr, cv2.COLOR_BGR2RGB)
     else:
-        real_vis = real_patch
+        real_raw_vis = real_raw
+        real_thr_vis = real_thr
 
     tags = [f"{record['angle']}°"]
     if record["flip_h"]:
@@ -993,8 +1090,11 @@ def save_comparison_preview(
     if record["inverted"]:
         tags.append("inv")
     pose_str = ", ".join(tags)
+    thr_str = (
+        f"t={record['threshold']}" if record.get("threshold") is not None else "no-t"
+    )
 
-    fig, axes = plt.subplots(1, 4, figsize=(17, 4.2))
+    fig, axes = plt.subplots(1, 5, figsize=(21, 4.2))
     axes[0].imshow(target, cmap="gray", vmin=0, vmax=1)
     axes[0].set_title(f"Target ({frame_path.name})")
 
@@ -1003,13 +1103,16 @@ def save_comparison_preview(
         f"Binary ({record['map_kind']}/s{record['scale']}/{record['quantile']})\n[{pose_str}]"
     )
 
-    axes[2].imshow(real_vis, cmap="gray" if real_vis.ndim == 2 else None)
-    axes[2].set_title(
-        f"Real Moon ({record['orig_w']}x{record['orig_h']})\n[{pose_str}]"
+    axes[2].imshow(real_raw_vis, cmap="gray" if real_raw_vis.ndim == 2 else None)
+    axes[2].set_title(f"Real Moon (raw)\n{record['orig_w']}x{record['orig_h']}")
+
+    axes[3].imshow(real_thr_vis, cmap="gray" if real_thr_vis.ndim == 2 else None)
+    axes[3].set_title(
+        f"Real Moon (threshold)\n[{thr_str}, g={tone_gamma}]"
     )
 
-    axes[3].imshow(diff, cmap="gray", vmin=0, vmax=1)
-    axes[3].set_title(f"Diff (acc={float(record['accuracy']) * 100:.2f}%)")
+    axes[4].imshow(diff, cmap="gray", vmin=0, vmax=1)
+    axes[4].set_title(f"Diff (acc={float(record['accuracy']) * 100:.2f}%)")
 
     for ax in axes:
         ax.axis("off")
@@ -1133,8 +1236,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--topk",
         type=int,
-        default=16,
-        help="Number of diverse Stage 1 candidates per frame refined in Stage 2 (default: 16)",
+        default=32,
+        help="Number of diverse Stage 1 candidates per frame refined in Stage 2 (default: 32)",
+    )
+    parser.add_argument(
+        "--chunk-size",
+        type=int,
+        default=200,
+        help="Checkpoint interval in frames for incremental saving (default: 200; 0 disables chunking)",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume from existing --meta JSON, skipping already-matched frames and merging new chunks",
     )
     parser.add_argument(
         "--s1-exact",
@@ -1165,10 +1279,23 @@ def parse_args() -> argparse.Namespace:
         help="Directory for real lunar texture crops when --save-real is set",
     )
     parser.add_argument(
+        "--real-tone",
+        type=str,
+        choices=("threshold", "raw"),
+        default="threshold",
+        help="Tone mapping for --save-real crops: threshold-centered S-curve or raw (default: threshold)",
+    )
+    parser.add_argument(
+        "--tone-gamma",
+        type=float,
+        default=0.55,
+        help="Contrast gamma for --real-tone threshold (<1 boosts separation near threshold; default: 0.55)",
+    )
+    parser.add_argument(
         "--save-preview",
         type=Path,
         default=None,
-        help="Optional path to save a 4-panel visual comparison image (single-frame mode)",
+        help="Optional path to save a 5-panel visual comparison image (single-frame mode)",
     )
     return parser.parse_args()
 
@@ -1193,25 +1320,49 @@ def main() -> None:
             "Run `python preprocess.py` first."
         )
 
+    manifest_maps = load_threshold_manifest(args.moon_dir)
+    if not manifest_maps:
+        print(
+            f"Warning: {args.moon_dir / 'manifest.json'} not found; "
+            "threshold metadata will be null. Run `python preprocess.py` to generate it."
+        )
+
+    meta_path = args.meta if args.meta is not None else (args.output_dir / "matches.json")
+
+    # Resume support: load previously saved matches and skip already-completed frames
+    records_by_frame: dict[str, dict[str, object]] = {}
+    cum_stage1 = 0.0
+    cum_stage2 = 0.0
+    cum_elapsed = 0.0
+    if args.resume and meta_path.exists():
+        prev_data = json.loads(meta_path.read_text(encoding="utf-8"))
+        for rec in prev_data.get("matches", []):
+            if isinstance(rec, dict) and "frame" in rec:
+                records_by_frame[str(rec["frame"])] = rec
+        prev_sum = prev_data.get("summary", {})
+        cum_stage1 = float(prev_sum.get("stage1_seconds", 0.0))
+        cum_stage2 = float(prev_sum.get("stage2_seconds", 0.0))
+        cum_elapsed = float(prev_sum.get("elapsed_seconds", 0.0))
+
+    pending_paths = (
+        [fp for fp in frame_paths if fp.name not in records_by_frame]
+        if args.resume
+        else list(frame_paths)
+    )
+
+    if args.resume:
+        already = len(frame_paths) - len(pending_paths)
+        print(
+            f"Resume: {already} frame(s) already matched in {meta_path}, "
+            f"{len(pending_paths)} remaining."
+        )
+        if not pending_paths:
+            print("All requested frames are already matched!")
+            return
+
     allow_flip = not args.no_flip
     allow_invert = not args.no_invert
     orientations = build_coarse_orientations(args.angle_step, allow_flip)
-
-    # Load and deduplicate target frames
-    unique_list: list[np.ndarray] = []
-    hash_to_uid: dict[str, int] = {}
-    frame_to_unique: list[int] = []
-    for fp in frame_paths:
-        arr = load_binary_uint8(fp)
-        digest = hashlib.md5(arr.tobytes()).hexdigest()
-        uid = hash_to_uid.get(digest)
-        if uid is None:
-            uid = len(unique_list)
-            hash_to_uid[digest] = uid
-            unique_list.append(arr)
-        frame_to_unique.append(uid)
-
-    unique_frames = np.stack(unique_list, axis=0)  # (U, h, w) uint8 {0, 1}
 
     # Group lunar maps by (scale, kind), coarse scales first
     by_key: dict[tuple[int, str], list[LunarMapSpec]] = defaultdict(list)
@@ -1222,51 +1373,9 @@ def main() -> None:
     ]
     scales_searched = sorted({s.scale for s in map_specs})
 
-    print(
-        f"Device: {device_name} | Frames: {len(frame_paths)} ({len(unique_list)} unique) | "
-        f"Maps: {len(map_specs)} across scales {scales_searched}\n"
-        f"Scheme A -> coarse_step={args.angle_step}°, fine_step={args.fine_angle_step}°, "
-        f"orientations={len(orientations)} (flip={allow_flip}), invert={allow_invert} "
-        f"(effective {len(orientations) * (2 if allow_invert else 1)}x coarse poses), topk={args.topk}"
-    )
+    chunk_size = args.chunk_size if args.chunk_size > 0 else len(pending_paths)
+    num_chunks = (len(pending_paths) + chunk_size - 1) // chunk_size
 
-    candidate_pools: list[list[Candidate]] = [[] for _ in range(len(unique_list))]
-
-    t0 = time.perf_counter()
-    pbar = tqdm(groups, desc="Stage 1 global FFT", unit="group")
-    for (scale, kind), group_specs in pbar:
-        coarse_factor = 1 if (scale != 1 or args.s1_exact) else 2
-        pbar.set_postfix_str(
-            f"{kind}/s{scale} ({len(group_specs)} maps, c={coarse_factor})"
-        )
-        stage1_search_group(
-            group_specs=group_specs,
-            unique_frames=unique_frames,
-            orientations=orientations,
-            candidate_pools=candidate_pools,
-            device=device,
-            topk=args.topk,
-            allow_invert=allow_invert,
-            coarse_factor=coarse_factor,
-        )
-
-    if device.type == "cuda":
-        torch.cuda.synchronize()
-    t1 = time.perf_counter()
-
-    refined_results = stage2_refine_candidates(
-        candidate_pools=candidate_pools,
-        unique_frames=unique_frames,
-        device=device,
-        angle_step=args.angle_step,
-        fine_angle_step=args.fine_angle_step,
-    )
-
-    if device.type == "cuda":
-        torch.cuda.synchronize()
-    t2 = time.perf_counter()
-
-    meta_path = args.meta if args.meta is not None else (args.output_dir / "matches.json")
     config_info: dict[str, object] = {
         "scheme": "A_coarse_fft_plus_continuous_refinement",
         "scales_searched": scales_searched,
@@ -1276,34 +1385,198 @@ def main() -> None:
         "allow_invert": allow_invert,
         "topk": args.topk,
         "s1_exact": args.s1_exact,
+        "chunk_size": chunk_size,
+        "real_tone": args.real_tone,
+        "tone_gamma": args.tone_gamma,
     }
-    records = verify_and_export(
-        frame_paths=frame_paths,
-        frame_to_unique=frame_to_unique,
-        unique_frames=unique_frames,
-        refined_results=refined_results,
-        output_dir=args.output_dir,
-        meta_path=meta_path,
-        save_binary=not args.no_save_binary,
-        save_real=args.save_real,
-        real_dir=args.real_dir,
-        elapsed_sec=t2 - t0,
-        stage1_sec=t1 - t0,
-        stage2_sec=t2 - t1,
-        device_name=device_name,
-        config_info=config_info,
+
+    print(
+        f"Device: {device_name} | Pending frames: {len(pending_paths)} "
+        f"(chunks={num_chunks}, chunk_size={chunk_size}) | "
+        f"Maps: {len(map_specs)} across scales {scales_searched}\n"
+        f"Scheme A -> coarse_step={args.angle_step}°, fine_step={args.fine_angle_step}°, "
+        f"orientations={len(orientations)} (flip={allow_flip}), invert={allow_invert} "
+        f"(effective {len(orientations) * (2 if allow_invert else 1)}x coarse poses), topk={args.topk}"
     )
 
-    accs = [float(r["accuracy"]) for r in records]
+    source_cache = load_source_lunar_maps() if args.save_real else {}
+    source_dims = get_source_dims(source_cache)
+    sample_frame = load_binary_uint8(pending_paths[0])
+    frame_h, frame_w = sample_frame.shape
+
+    # Cross-chunk hash cache so identical frames appearing in later chunks skip recomputation
+    global_hash_cache: dict[str, dict[str, object]] = {}
+    if args.resume and records_by_frame:
+        for fp in frame_paths:
+            if fp.name in records_by_frame:
+                arr = load_binary_uint8(fp)
+                digest = hashlib.md5(arr.tobytes()).hexdigest()
+                global_hash_cache.setdefault(digest, records_by_frame[fp.name])
+
+    all_records: list[dict[str, object]] = []
+    run_t0 = time.perf_counter()
+
+    for c_idx in range(num_chunks):
+        c_start = c_idx * chunk_size
+        chunk_paths = pending_paths[c_start : c_start + chunk_size]
+        if num_chunks > 1:
+            print(
+                f"\n=== Chunk {c_idx + 1}/{num_chunks}: "
+                f"{chunk_paths[0].name} .. {chunk_paths[-1].name} ({len(chunk_paths)} frames) ==="
+            )
+
+        # Deduplicate frames against both cross-chunk cache and within this chunk
+        reused_paths: list[tuple[Path, dict[str, object]]] = []
+        compute_paths: list[Path] = []
+        compute_digests: list[str] = []
+        unique_list: list[np.ndarray] = []
+        unique_digests: list[str] = []
+        hash_to_uid: dict[str, int] = {}
+        frame_to_unique: list[int] = []
+
+        for fp in chunk_paths:
+            arr = load_binary_uint8(fp)
+            digest = hashlib.md5(arr.tobytes()).hexdigest()
+            cached = global_hash_cache.get(digest)
+            if cached is not None:
+                reused_paths.append((fp, cached))
+                continue
+            uid = hash_to_uid.get(digest)
+            if uid is None:
+                uid = len(unique_list)
+                hash_to_uid[digest] = uid
+                unique_list.append(arr)
+                unique_digests.append(digest)
+            compute_paths.append(fp)
+            compute_digests.append(digest)
+            frame_to_unique.append(uid)
+
+        # Export reused identical frames immediately
+        for fp, cached_rec in reused_paths:
+            m_idx = re.search(r"(\d+)", fp.stem)
+            rec = dict(cached_rec)
+            rec["frame"] = fp.name
+            rec["frame_index"] = int(m_idx.group(1)) if m_idx else -1
+            records_by_frame[fp.name] = rec
+            if not args.no_save_binary:
+                src_bin = args.output_dir / str(cached_rec["frame"])
+                if src_bin.exists():
+                    cv2.imwrite(
+                        str(args.output_dir / fp.name),
+                        cv2.imread(str(src_bin), cv2.IMREAD_GRAYSCALE),
+                    )
+                else:
+                    M_bin = load_binary_uint8(Path(str(rec["binary_map"])))
+                    patch = sample_binary_patch_exact(
+                        M_bin,
+                        float(rec["cx"]),
+                        float(rec["cy"]),
+                        frame_w,
+                        frame_h,
+                        float(rec["angle"]),
+                        bool(rec["flip_h"]),
+                        bool(rec["inverted"]),
+                    )
+                    cv2.imwrite(str(args.output_dir / fp.name), patch * 255)
+            if args.save_real:
+                real_patch = crop_real_lunar_patch(
+                    rec, source_cache, tone_mode=args.real_tone, tone_gamma=args.tone_gamma
+                )
+                cv2.imwrite(str(args.real_dir / fp.name), real_patch)
+
+        chunk_t0 = time.perf_counter()
+        if unique_list:
+            unique_frames = np.stack(unique_list, axis=0)
+            candidate_pools: list[list[Candidate]] = [[] for _ in range(len(unique_list))]
+
+            pbar = tqdm(groups, desc="Stage 1 global FFT", unit="group")
+            for (scale, kind), group_specs in pbar:
+                coarse_factor = 1 if (scale != 1 or args.s1_exact) else 2
+                pbar.set_postfix_str(
+                    f"{kind}/s{scale} ({len(group_specs)} maps, c={coarse_factor})"
+                )
+                stage1_search_group(
+                    group_specs=group_specs,
+                    unique_frames=unique_frames,
+                    orientations=orientations,
+                    candidate_pools=candidate_pools,
+                    device=device,
+                    topk=args.topk,
+                    allow_invert=allow_invert,
+                    coarse_factor=coarse_factor,
+                )
+
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            chunk_t1 = time.perf_counter()
+
+            refined_results = stage2_refine_candidates(
+                candidate_pools=candidate_pools,
+                unique_frames=unique_frames,
+                device=device,
+                angle_step=args.angle_step,
+                fine_angle_step=args.fine_angle_step,
+            )
+
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            chunk_t2 = time.perf_counter()
+
+            chunk_records = verify_chunk_records(
+                frame_paths=compute_paths,
+                frame_to_unique=frame_to_unique,
+                unique_frames=unique_frames,
+                refined_results=refined_results,
+                manifest_maps=manifest_maps,
+                source_dims=source_dims,
+                source_cache=source_cache,
+                output_dir=args.output_dir,
+                save_binary=not args.no_save_binary,
+                save_real=args.save_real,
+                real_dir=args.real_dir,
+                real_tone=args.real_tone,
+                tone_gamma=args.tone_gamma,
+            )
+
+            for rec, digest in zip(chunk_records, compute_digests):
+                records_by_frame[str(rec["frame"])] = rec
+                global_hash_cache.setdefault(digest, rec)
+
+            cum_stage1 += chunk_t1 - chunk_t0
+            cum_stage2 += chunk_t2 - chunk_t1
+            cum_elapsed += chunk_t2 - chunk_t0
+
+        all_records = save_matches_atomic(
+            records_by_frame=records_by_frame,
+            meta_path=meta_path,
+            frame_size=(frame_w, frame_h),
+            source_dims=source_dims,
+            device_name=device_name,
+            config_info=config_info,
+            elapsed_sec=cum_elapsed,
+            stage1_sec=cum_stage1,
+            stage2_sec=cum_stage2,
+        )
+
+        if num_chunks > 1:
+            chunk_accs = [float(records_by_frame[p.name]["accuracy"]) for p in chunk_paths]
+            print(
+                f"Checkpoint saved ({len(all_records)} total frames in {meta_path}) | "
+                f"chunk mean acc={np.mean(chunk_accs) * 100:.2f}%"
+            )
+
+    run_elapsed = time.perf_counter() - run_t0
+    accs = [float(r["accuracy"]) for r in all_records]
     print(
-        f"Done in {t2 - t0:.2f}s (Stage1={t1 - t0:.2f}s, Stage2={t2 - t1:.2f}s)! "
+        f"Done in {run_elapsed:.2f}s (total accumulated: {cum_elapsed:.2f}s, "
+        f"Stage1={cum_stage1:.2f}s, Stage2={cum_stage2:.2f}s)! "
         f"Mean accuracy: {np.mean(accs) * 100:.2f}% "
         f"(min={np.min(accs) * 100:.2f}%, max={np.max(accs) * 100:.2f}%)"
     )
-    if len(records) == 1:
-        r = records[0]
+    if len(frame_paths) == 1 and frame_paths[0].name in records_by_frame:
+        r = records_by_frame[frame_paths[0].name]
         print(
-            f"Best match for {r['frame']}: {r['binary_map']} "
+            f"Best match for {r['frame']}: {r['binary_map']} (threshold={r['threshold']}) "
             f"@ center=({r['cx']}, {r['cy']}), angle={r['angle']}°, "
             f"flip_h={r['flip_h']}, inverted={r['inverted']} -> "
             f"source {r['source_map']} center=({r['orig_cx']}, {r['orig_cy']}), "
@@ -1314,10 +1587,11 @@ def main() -> None:
             save_comparison_preview(
                 frame_path=frame_paths[0],
                 record=r,
-                binary_moon_path=args.output_dir / r["frame"],
+                binary_moon_path=args.output_dir / str(r["frame"]),
                 preview_path=args.save_preview,
+                tone_gamma=args.tone_gamma,
             )
-            print(f"Saved 4-panel preview to {args.save_preview}")
+            print(f"Saved 5-panel preview to {args.save_preview}")
     print(f"Metadata saved to {meta_path}")
 
 

@@ -20,6 +20,7 @@ data/moon-processed/color/*
 data/moon-processed/ldem/*
 !data/moon-processed/ldem/.gitkeep
 data/moon-processed/*.png
+data/moon-processed/manifest.json
 data/moon-chosen/*
 !data/moon-chosen/.gitkeep
 

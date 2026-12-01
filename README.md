@@ -22,6 +22,7 @@ Lunar-bad-apple/
     │   ├── lroc_color_poles_8k.tif  # NASA CGI Moon Kit 8K 月表彩色纹理图 (8192×4096)
     │   └── ldem_16.tif              # NASA CGI Moon Kit LOLA 月表高程图 (5760×2880, float32 km)
     ├── moon-processed/           # 五级多尺度金字塔 × 11 档分位数二值化月表图（共 110 张）
+    │   ├── manifest.json         # 记录全部 110 张图的精确二值化阈值与分布统计
     │   ├── color/
     │   │   └── s1/ s2/ s4/ s8/ s16/ # 8192×4096 ~ 512×256
     │   └── ldem/
@@ -104,7 +105,7 @@ python prepare.py --fps 15
 
 ### 3. 构建多尺度金字塔与多分位数二值化 (`preprocess.py`)
 
-对 `lroc_color_poles_8k.tif`（8192×4096）和 `ldem_16.tif`（5760×2880）构建五级精确整除金字塔 `s1 / s2 / s4 / s8 / s16`（其中 `s1` 为原分辨率不降采样），并对每一尺度分别以 11 档分位数（`5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 95`）作为阈值二值化，分类保存至 `data/moon-processed/{color,ldem}/s{scale}/`（共 110 张，约 25.3 MiB）：
+对 `lroc_color_poles_8k.tif`（8192×4096）和 `ldem_16.tif`（5760×2880）构建五级精确整除金字塔 `s1 / s2 / s4 / s8 / s16`（其中 `s1` 为原分辨率不降采样），并对每一尺度分别以 11 档分位数（`5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 95`）作为阈值二值化，分类保存至 `data/moon-processed/{color,ldem}/s{scale}/`（共 110 张，约 25.3 MiB），同时生成阈值清单 `data/moon-processed/manifest.json` 供后续回切与对比度增强使用：
 
 ```bash
 python preprocess.py
@@ -118,26 +119,28 @@ python preprocess.py --scales 1 2 4 8 16 --quantiles 5 10 20 30 40 50 60 70 80 9
 
 ### 4. GPU 多尺度逐帧匹配与原数据记录 (`match.py`)
 
-采用**两阶段由粗到精方案（支持零成本反色 + 水平镜像 + 连续任意角度旋转）**：
-1. **Stage 1（全局 GPU 批量 FFT）**：为每个粗角度（默认每 `30°`，12 个角度）× 水平镜像构建三值旋转掩码模板 $T_\theta = W_\theta - 2 B_\theta \in \{-1, 0, +1\}$，单次 `irfft2` 即可同时求得精确有效区误差（`argmin`）与**零额外 FFT 成本的反色匹配**（`argmax`），跨全部 110 张多尺度金字塔图保留每帧 Top-16 空间多样化候选；
-2. **Stage 2（GPU 连续角度与位置精调）**：利用 `torch.nn.functional.grid_sample` 在原生二值图上对 Top-16 候选做 `±15°` 内 `1°` 细扫与局部平移 × `0.5°` 精调，最终精确回切原图无黑边。
+采用**两阶段由粗到精方案（支持零成本反色 + 水平镜像 + 连续任意角度旋转 + 断点续跑 + 阈值对比度增强）**：
+1. **Stage 1（全局 GPU 批量 FFT）**：为每个粗角度（默认每 `30°`，12 个角度）× 水平镜像构建三值旋转掩码模板 $T_\theta = W_\theta - 2 B_\theta \in \{-1, 0, +1\}$，单次 `irfft2` 同时求得精确有效区误差（`argmin`）与**零额外 FFT 成本的反色匹配**（`argmax`），跨全部 110 张多尺度金字塔图保留每帧 Top-32 空间多样化候选；
+2. **Stage 2（GPU 连续角度与位置精调）**：利用 `torch.nn.functional.grid_sample` 在原生二值图上对 Top-32 候选做 `±15°` 内 `1°` 细扫与局部平移 × `0.5°` 精调，最终精确回切原图无黑边；
+3. **分块落盘与断点续跑**：每处理 `--chunk-size`（默认 `200`）帧原子写入一次 `matches.json`，支持随时中断后用 `--resume` 接续；
+4. **基于二值化阈值的真实月表增强**：每帧元数据保存精确 `threshold`，`crop_real_lunar_patch()` 默认以该阈值为中心施加纹理保留型幂次 S 曲线（`--real-tone threshold`，`--tone-gamma 0.55`，也可切回 `raw`），让月表在保留环形山细节的同时清晰呈现 Bad Apple!! 剪影。
 
 ```bash
-# 单帧测试（30° 粗搜 -> 0.5° 连续精调，含镜像与反色，并顺便导出真实月表切片）
+# 单帧测试（30° 粗搜 -> 0.5° 连续精调，含镜像与反色，并导出阈值增强后的真实月表切片）
 python match.py --frame 01000.png --save-real
 
-# 批量匹配全片 6,573 帧
-python match.py --all
+# 批量匹配全片 6,573 帧（每 200 帧自动保存检查点，中断后直接加 --resume 续跑）
+python match.py --all --resume --chunk-size 200
 
-# 自定义粗角度步长或关闭镜像 / 反色
-python match.py --frame 01000.png --angle-step 15
-python match.py --frame 01000.png --no-flip --no-invert
+# 自定义粗角度步长、候选数或切换原始真实月表色调
+python match.py --frame 01000.png --angle-step 15 --topk 32 --real-tone raw
 ```
 
-`data/moon-chosen/matches.json` 为每帧保留了可直接无黑边旋转回切真实月表原图的完整几何元数据：
+`data/moon-chosen/matches.json` 为每帧保留了可直接无黑边旋转回切真实月表原图的完整几何与阈值元数据：
 - `source_map`：`data/moon/lroc_color_poles_8k.tif` 或 `data/moon/ldem_16.tif`
 - `orig_cx`, `orig_cy`, `orig_w`, `orig_h`：原始高分辨率月表图上的精确切片中心与尺寸
 - `angle`, `flip_h`, `inverted`：连续旋转角（度）、水平镜像标志、极性反色标志
+- `threshold`, `threshold_unit`：命中图对应的精确二值化阈值（灰度值或高程 km），供后期纹理保留对比度增强使用
 - `binary_map`, `map_kind`, `scale`, `quantile`, `cx`, `cy`, `error`, `accuracy`
 
 ---
