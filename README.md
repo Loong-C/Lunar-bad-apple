@@ -167,6 +167,16 @@ python render.py --layout compare-kinds --start 1150 --end 1269 --output output/
 
 ---
 
+## 全片实测成绩（6,573 帧 · 30 fps · RTX 4060 Ti · `s1`）
+
+| 版本 | 匹配帧数 | 全片平均准确率 | 准确率范围 | 镜像帧占比 | 反色帧占比 | 匹配耗时 | 成片输出 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **纯实拍纹理版 (`color`)** | 6,573 / 6,573 | **`90.93%`** | `71.97% ~ 100.00%` | `48.9%` (3,211) | `56.2%` (3,694) | `85.8 min` | `output/lunar_bad_apple_color.mp4` (`_hud.mp4`) |
+| **纯地形高程版 (`ldem`)** | 6,573 / 6,573 | **`92.97%`** | `75.50% ~ 100.00%` | `48.2%` (3,167) | `52.9%` (3,476) | `53.7 min` | `output/lunar_bad_apple_ldem.mp4` (`_hud.mp4`) |
+| **双版本三联对比** | 6,573 / 6,573 | — | — | — | — | 渲染 `< 30 s` | `output/lunar_bad_apple_compare_kinds.mp4` |
+
+---
+
 ## 项目进度
 
 - [x] 下载 Bad Apple!! 原始视频至 `data/`
@@ -174,5 +184,5 @@ python render.py --layout compare-kinds --start 1150 --end 1269 --output output/
 - [x] 编写 `prepare.py`，生成降采样二值化帧至 `data/bad-apple-img/`
 - [x] 编写 `preprocess.py`，构建五级多尺度金字塔并多分位数二值化输出至 `data/moon-processed/{color,ldem}/s*/`
 - [x] 编写 `match.py`，实现 GPU 两阶段 `s1` 匹配（`color`/`ldem` 严格分离、任意角度旋转、镜像、反色、断点续跑与阈值记录）
-- [x] 编写 `render.py` 并完成 120 帧（`1150~1269`）纯 `color` 与纯 `ldem` 分离带音轨样片渲染
-- [ ] 运行全片 6,573 帧匹配并渲染完整版月球表面 Bad Apple!! 视频
+- [x] 编写 `render.py`，支持无黑边旋转回切真实月表、阈值对比度增强、月球经纬度 HUD 与原片音轨对齐
+- [x] 完成全片 6,573 帧纯 `color` 与纯 `ldem` 双版本匹配并渲染全部 3 分 39 秒完整版月球表面 Bad Apple!! 视频
