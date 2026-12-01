@@ -1,24 +1,39 @@
-"""GPU-accelerated multi-scale lunar surface matching for Bad Apple!! frames.
+"""GPU-accelerated multi-scale lunar matching with inversion, mirroring, and arbitrary rotation.
 
-Searches across the multi-scale quantile-binarized lunar pyramid under
-``data/moon-processed/{color,ldem}/s{1,2,4,8,16}/`` using PyTorch CUDA
-batched 2D FFT cross-correlation + integral window sums (with automatic CPU
-fallback). Preserves exact original-map crop coordinates in
-``data/moon-chosen/matches.json`` so the final video composer can cut directly
-from the real high-resolution lunar maps in ``data/moon/``.
+Implements a two-stage coarse-to-fine matching pipeline (Scheme A) across the
+multi-scale quantile-binarized lunar pyramid ``data/moon-processed/{color,ldem}/s*/``:
+
+1. **Stage 1 — Global GPU FFT search (coarse angles x mirror x free inversion)**
+   For each frame, constructs rotated/mirrored bipolar masked templates
+   ``T = W - 2 * B_rot`` in ``{-1, 0, +1}``, where ``W`` masks out the empty
+   rotated corners. A single 2D ``irfft2`` evaluates the exact masked Hamming
+   distance ``D = S_B + (M ★ T)`` at every valid position, while ``argmax``
+   simultaneously yields the exact **inverted** lunar match ``D_inv = S_W - D``
+   at zero extra FFT cost. Retains the Top-K spatially diverse candidates per
+   frame across all scales, quantiles, angles, flips, and polarities.
+
+2. **Stage 2 — Local continuous angle & shift refinement on GPU**
+   Refines each frame's Top-K candidates directly on the native binary pyramid
+   maps using batched ``torch.nn.functional.grid_sample``:
+   - Fine angle sweep over ``[coarse_angle - step/2, coarse_angle + step/2]``
+     at ``1°`` increments;
+   - Local position + half-degree polish (``±2 px`` / ``±3 px`` x ``±0.5°``).
+
+Saves exact original-map geometry (``source_map``, ``orig_cx``, ``orig_cy``,
+``orig_w``, ``orig_h``, ``angle``, ``flip_h``, ``inverted``) in
+``data/moon-chosen/matches.json`` so the final video synthesizer can cut
+border-free rotated/mirrored real lunar textures directly from ``data/moon/``.
 
 Usage:
-    # Test on a single frame (exact multi-scale GPU search)
-    python match.py --frame 01000.png
+    # Single-frame test with real lunar crop & 4-panel preview
+    python match.py --frame 01000.png --save-real
 
-    # Match all 6,573 frames (exact GPU search)
+    # Full-video match (all 6,573 frames, 30° coarse -> 0.5° fine)
     python match.py --all
 
-    # Match all frames with 2x coarse-to-fine acceleration on s1 maps
-    python match.py --all --fast
-
-    # Also export real lunar texture crops for visual inspection
-    python match.py --frame 01000.png --save-real
+    # Finer 15° coarse sweep or disable inversion
+    python match.py --frame 01000.png --angle-step 15
+    python match.py --frame 01000.png --no-invert
 """
 
 from __future__ import annotations
@@ -26,6 +41,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import time
 from collections import Counter, defaultdict
@@ -55,6 +71,18 @@ class LunarMapSpec:
     quantile: str
     binary_path: Path
     source_path: Path
+
+
+@dataclass
+class Candidate:
+    err_rate: float
+    spec: LunarMapSpec
+    cx: float
+    cy: float
+    angle: float
+    flip_h: bool
+    inverted: bool
+    coarse_step: int  # 2 if from 2x-downsampled s1 screening, else 1
 
 
 def discover_lunar_maps(
@@ -93,7 +121,7 @@ def discover_lunar_maps(
             )
         )
 
-    # Search coarse (small) scales first so upper bounds tighten quickly
+    # Smallest (coarsest) scales first
     specs.sort(key=lambda s: (-s.scale, s.kind, s.binary_path.name))
     return specs
 
@@ -106,335 +134,604 @@ def load_binary_uint8(path: Path) -> np.ndarray:
     return (img >= 128).astype(np.uint8)
 
 
-def compute_window_sums(M: torch.Tensor, h: int, w: int) -> torch.Tensor:
-    """Compute exact sum of every h x w sliding window using an int32 integral image."""
+def build_patch_to_map_affine(
+    cx: float,
+    cy: float,
+    w: int,
+    h: int,
+    angle_deg: float,
+    flip_h: bool,
+) -> np.ndarray:
+    """Build 2x3 inverse-map affine matrix mapping patch (u, v) -> map (x, y).
+
+    Exact canonical transform shared by Stage 1, Stage 2, verification, and
+    real high-resolution lunar map cropping:
+        du = -(u - uc) if flip_h else (u - uc)
+        dv = v - vc
+        x  = cx + du * cos(a) - dv * sin(a)
+        y  = cy + du * sin(a) + dv * cos(a)
+    """
+    alpha = math.radians(angle_deg)
+    ca = math.cos(alpha)
+    sa = math.sin(alpha)
+    su = -1.0 if flip_h else 1.0
+    uc = (w - 1) * 0.5
+    vc = (h - 1) * 0.5
+    tx = cx - su * uc * ca + vc * sa
+    ty = cy - su * uc * sa - vc * ca
+    return np.array(
+        [[su * ca, -sa, tx], [su * sa, ca, ty]],
+        dtype=np.float64,
+    )
+
+
+def rotated_half_extents(w: int, h: int, angle_deg: float) -> tuple[float, float]:
+    """Return half-extents (rx, ry) in map coordinates for a rotated w x h patch."""
+    alpha = math.radians(angle_deg)
+    ca = abs(math.cos(alpha))
+    sa = abs(math.sin(alpha))
+    rx = 0.5 * ((w - 1) * ca + (h - 1) * sa)
+    ry = 0.5 * ((w - 1) * sa + (h - 1) * ca)
+    return rx, ry
+
+
+def sample_binary_patch_exact(
+    M: np.ndarray,
+    cx: float,
+    cy: float,
+    w: int,
+    h: int,
+    angle_deg: float,
+    flip_h: bool,
+    inverted: bool,
+) -> np.ndarray:
+    """Sample a binary {0, 1} patch from map M using the canonical affine transform."""
     H, W = M.shape
-    P = torch.zeros((H + 1, W + 1), dtype=torch.int32, device=M.device)
-    P[1:, 1:] = M.to(torch.int32).cumsum(dim=0).cumsum(dim=1)
-    S_M = P[h:, w:] - P[:-h, w:] - P[h:, :-w] + P[:-h, :-w]
-    return S_M.to(torch.float32)
+    rx, ry = rotated_half_extents(w, h, angle_deg)
+    x0 = max(0, int(math.floor(cx - rx)) - 2)
+    y0 = max(0, int(math.floor(cy - ry)) - 2)
+    x1 = min(W, int(math.ceil(cx + rx)) + 3)
+    y1 = min(H, int(math.ceil(cy + ry)) + 3)
+    roi = M[y0:y1, x0:x1]
+    A = build_patch_to_map_affine(cx - x0, cy - y0, w, h, angle_deg, flip_h)
+    patch = cv2.warpAffine(
+        roi,
+        A,
+        (w, h),
+        flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+    patch = (patch > 0).astype(np.uint8)
+    if inverted:
+        patch = 1 - patch
+    return patch
 
 
-def compute_box_sums_float(X: torch.Tensor, h: int, w: int) -> torch.Tensor:
-    """Compute float64-accumulated sliding window sums for coarse-to-fine screening."""
-    H, W = X.shape
-    P = torch.zeros((H + 1, W + 1), dtype=torch.float64, device=X.device)
-    P[1:, 1:] = X.to(torch.float64).cumsum(dim=0).cumsum(dim=1)
-    S = P[h:, w:] - P[:-h, w:] - P[h:, :-w] + P[:-h, :-w]
-    return S.to(torch.float32)
+def build_orientation_geometry(
+    w: int, h: int, angle_deg: float, flip_h: bool
+) -> tuple[int, int, np.ndarray, np.ndarray, np.ndarray]:
+    """Precompute rotated template box (bh, bw), mask W, and nearest (v, u) lookup indices.
+
+    Vectorized across any number of frames B of shape (N, h, w):
+        B_rot = where(W, B[:, v_idx, u_idx], 0)
+        T = W - 2 * B_rot
+    """
+    rx, ry = rotated_half_extents(w, h, angle_deg)
+    bw = int(math.ceil(2.0 * rx)) + 1
+    bh = int(math.ceil(2.0 * ry)) + 1
+    bxc = (bw - 1) * 0.5
+    byc = (bh - 1) * 0.5
+
+    by, bx = np.mgrid[0:bh, 0:bw].astype(np.float64)
+    dx = bx - bxc
+    dy = by - byc
+
+    alpha = math.radians(angle_deg)
+    ca = math.cos(alpha)
+    sa = math.sin(alpha)
+    su = -1.0 if flip_h else 1.0
+
+    # Inverse of (dx, dy) = (du*ca - dv*sa, du*sa + dv*ca)
+    du = dx * ca + dy * sa
+    dv = -dx * sa + dy * ca
+
+    uc = (w - 1) * 0.5
+    vc = (h - 1) * 0.5
+    u = uc + su * du
+    v = vc + dv
+
+    valid = (u >= -0.5) & (u <= w - 0.5) & (v >= -0.5) & (v <= h - 0.5)
+    u_idx = np.clip(np.rint(u).astype(np.int64), 0, w - 1)
+    v_idx = np.clip(np.rint(v).astype(np.int64), 0, h - 1)
+    return bh, bw, valid, v_idx, u_idx
+
+
+def insert_candidate(
+    pool: list[Candidate],
+    cand: Candidate,
+    topk: int,
+    min_dist_px: float = 16.0,
+) -> None:
+    """Maintain a Top-K spatially diverse candidate list (sorted ascending by err_rate)."""
+    if len(pool) >= topk and cand.err_rate >= pool[-1].err_rate:
+        return
+
+    min_dist_sq = min_dist_px * min_dist_px
+    for i, existing in enumerate(pool):
+        if (
+            existing.spec.binary_path == cand.spec.binary_path
+            and existing.flip_h == cand.flip_h
+            and existing.inverted == cand.inverted
+        ):
+            dx = existing.cx - cand.cx
+            dy = existing.cy - cand.cy
+            ang_diff = abs((existing.angle - cand.angle + 180.0) % 360.0 - 180.0)
+            if dx * dx + dy * dy < min_dist_sq and ang_diff < 20.0:
+                if cand.err_rate < existing.err_rate:
+                    pool[i] = cand
+                    pool.sort(key=lambda c: c.err_rate)
+                return
+
+    pool.append(cand)
+    pool.sort(key=lambda c: c.err_rate)
+    if len(pool) > topk:
+        pool.pop()
 
 
 def choose_chunk_and_batch(
-    H: int, W: int, device: torch.device, coarse: bool = False
+    eff_H: int, eff_W: int, device: torch.device
 ) -> tuple[int, int]:
-    """Select VRAM-safe (maps_per_chunk, frames_per_batch) for a given map shape."""
-    eff_H = H // 2 if coarse else H
-    eff_W = W // 2 if coarse else W
+    """Select VRAM-safe (maps_per_chunk, templates_per_batch) for effective FFT size."""
     pixels = eff_H * eff_W
-
     if device.type != "cuda":
         if pixels >= 16_000_000:
             return 1, 2
         if pixels >= 4_000_000:
-            return 2, 8
-        return 11, 32
+            return 2, 6
+        return 11, 24
 
-    # Conservative budgets safe for 8 GB GPUs (e.g. RTX 4060 Ti with ~4-5 GB free)
-    # Resident map cost: F_M (~4*pixels) + S_M (~4*pixels) [+ M_bin (1*pixels) if coarse]
-    bytes_per_map = pixels * (12 if coarse else 8)
-    maps_budget = 1024 * 1024 * 1024  # ~1.0 GiB for cached maps
+    # Resident map cost: F_M (complex64 ~ 4*pixels bytes)
+    bytes_per_map = pixels * 5
+    maps_budget = 900 * 1024 * 1024  # ~900 MiB for cached F_M
     maps_per_chunk = max(1, min(11, int(maps_budget // max(bytes_per_map, 1))))
 
-    # Active batch cost: F_B + C + cuFFT workspace (~20 * pixels per frame in batch)
-    bytes_per_frame = pixels * 24
-    batch_budget = 900 * 1024 * 1024  # ~0.9 GiB for batched FFT
-    frames_per_batch = max(1, min(128, int(batch_budget // max(bytes_per_frame, 1))))
-    return maps_per_chunk, frames_per_batch
+    # Active batch cost: F_T + R + cuFFT workspace (~20*pixels per template)
+    bytes_per_tpl = pixels * 22
+    batch_budget = 950 * 1024 * 1024  # ~950 MiB for batched FFT
+    batch_size = max(1, min(128, int(batch_budget // max(bytes_per_tpl, 1))))
+    return maps_per_chunk, batch_size
+
+
+def build_coarse_orientations(
+    angle_step: float, allow_flip: bool
+) -> list[tuple[float, bool]]:
+    """Build list of (angle_deg, flip_h) orientations covering [0, 360)."""
+    if angle_step <= 0 or angle_step >= 360:
+        angles = [0.0]
+    else:
+        n_angles = max(1, int(round(360.0 / angle_step)))
+        angles = [(i * 360.0) / n_angles for i in range(n_angles)]
+
+    flips = [False, True] if allow_flip else [False]
+    return [(ang, fl) for ang in angles for fl in flips]
 
 
 @torch.inference_mode()
-def match_group_exact(
+def stage1_search_group(
     group_specs: list[LunarMapSpec],
     unique_frames: np.ndarray,
-    frame_sums: np.ndarray,
-    best_errors: np.ndarray,
-    best_specs: list[LunarMapSpec | None],
-    best_coords: np.ndarray,
+    orientations: list[tuple[float, bool]],
+    candidate_pools: list[list[Candidate]],
     device: torch.device,
+    topk: int,
+    allow_invert: bool,
+    coarse_factor: int = 1,
 ) -> None:
-    """Exact exhaustive GPU/CPU batched FFT matching across all maps of one (kind, scale)."""
-    N, h, w = unique_frames.shape
-    total_pixels = h * w
+    """Stage 1: Vectorized GPU batched FFT across one (kind, scale) and all orientations.
 
+    Groups orientations by identical bounding-box shape ``(bh, bw)`` so templates
+    are constructed directly on GPU and ``torch.min`` / ``torch.max`` run in a
+    single batched GPU reduction per map, with only one host sync per batch.
+    """
+    U, h_full, w_full = unique_frames.shape
     sample_map = load_binary_uint8(group_specs[0].binary_path)
-    H, W = sample_map.shape
-    out_H, out_W = H - h + 1, W - w + 1
-    if out_H <= 0 or out_W <= 0:
+    H_full, W_full = sample_map.shape
+
+    if coarse_factor == 2:
+        eff_H, eff_W = H_full // 2, W_full // 2
+        h_t, w_t = h_full // 2, w_full // 2
+        frames_f = torch.from_numpy(unique_frames).to(dtype=torch.float32)
+        frames_half = F.avg_pool2d(frames_f.unsqueeze(1), 2, 2).squeeze(1).numpy()
+        frames_eval = (frames_half >= 0.5).astype(np.uint8)
+    else:
+        eff_H, eff_W = H_full, W_full
+        h_t, w_t = h_full, w_full
+        frames_eval = unique_frames
+
+    # Group orientations by exact rotated bounding box (bh, bw)
+    buckets: dict[
+        tuple[int, int],
+        list[tuple[float, bool, np.ndarray, np.ndarray, np.ndarray]],
+    ] = defaultdict(list)
+    for ang, fl in orientations:
+        bh, bw, valid, v_idx, u_idx = build_orientation_geometry(w_t, h_t, ang, fl)
+        if eff_H - bh + 1 <= 0 or eff_W - bw + 1 <= 0:
+            continue
+        buckets[(bh, bw)].append((ang, fl, valid, v_idx, u_idx))
+
+    if not buckets:
         return
 
-    maps_per_chunk, batch_size = choose_chunk_and_batch(H, W, device, coarse=False)
+    maps_per_chunk, batch_size = choose_chunk_and_batch(eff_H, eff_W, device)
+    frames_g = torch.from_numpy(frames_eval).to(device=device, dtype=torch.uint8)
 
-    # Identify pure-black / pure-white frames (exact shortcut, zero FFT needed)
-    pure_black_idx = np.flatnonzero(frame_sums == 0)
-    pure_white_idx = np.flatnonzero(frame_sums == total_pixels)
-    normal_idx = np.flatnonzero((frame_sums > 0) & (frame_sums < total_pixels))
+    # Pre-upload bucket orientation lookup tables to GPU (tiny: a few hundred KB total)
+    gpu_buckets = []
+    for (bh, bw), items in buckets.items():
+        angs = [it[0] for it in items]
+        flips = [it[1] for it in items]
+        valid_g = torch.from_numpy(
+            np.stack([it[2].astype(np.float32) for it in items], axis=0)
+        ).to(device=device)
+        v_g = torch.from_numpy(
+            np.stack([it[3] for it in items], axis=0)
+        ).to(device=device, dtype=torch.long)
+        u_g = torch.from_numpy(
+            np.stack([it[4] for it in items], axis=0)
+        ).to(device=device, dtype=torch.long)
+        sw_g = valid_g.sum(dim=(1, 2))
+        gpu_buckets.append((bh, bw, angs, flips, valid_g, v_g, u_g, sw_g))
 
     for chunk_start in range(0, len(group_specs), maps_per_chunk):
         chunk_specs = group_specs[chunk_start : chunk_start + maps_per_chunk]
-        prepared = []
+        n_maps = len(chunk_specs)
+        prepared_F_M: list[torch.Tensor] = []
 
         for spec in chunk_specs:
             M_np = load_binary_uint8(spec.binary_path)
             M_t = torch.from_numpy(M_np).to(device=device, dtype=torch.float32)
-            S_M = compute_window_sums(M_t, h, w)
-            min_sm = float(S_M.min().item())
-            max_sm = float(S_M.max().item())
-
-            # Pure-black / pure-white frame exact shortcuts
-            if len(pure_black_idx) > 0:
-                flat_min = int(torch.argmin(S_M).item())
-                err = min_sm
-                y0, x0 = divmod(flat_min, out_W)
-                for idx in pure_black_idx:
-                    if err < best_errors[idx]:
-                        best_errors[idx] = err
-                        best_specs[idx] = spec
-                        best_coords[idx] = (x0, y0)
-
-            if len(pure_white_idx) > 0:
-                flat_max = int(torch.argmax(S_M).item())
-                err = float(total_pixels) - max_sm
-                y0, x0 = divmod(flat_max, out_W)
-                for idx in pure_white_idx:
-                    if err < best_errors[idx]:
-                        best_errors[idx] = err
-                        best_specs[idx] = spec
-                        best_coords[idx] = (x0, y0)
-
-            if len(normal_idx) > 0:
-                F_M = torch.fft.rfft2(M_t)
-                prepared.append((spec, F_M, S_M, min_sm, max_sm))
+            if coarse_factor == 2:
+                M_t = F.avg_pool2d(
+                    M_t.unsqueeze(0).unsqueeze(0), kernel_size=2, stride=2
+                ).squeeze(0).squeeze(0)
+            prepared_F_M.append(torch.fft.rfft2(M_t))
             del M_t
 
-        if not prepared or len(normal_idx) == 0:
-            if device.type == "cuda":
-                torch.cuda.empty_cache()
-            continue
+        for bh, bw, angs, flips, valid_g, v_g, u_g, sw_g in gpu_buckets:
+            out_H = eff_H - bh + 1
+            out_W = eff_W - bw + 1
+            n_orient = len(angs)
+            total_jobs = U * n_orient
 
-        # Process normal frames in batches, reusing F_B_conj across all maps in this chunk
-        for b_start in range(0, len(normal_idx), batch_size):
-            batch_ids = normal_idx[b_start : b_start + batch_size]
+            # Job index j -> (uid = j // n_orient, local_o = j % n_orient)
+            for j_start in range(0, total_jobs, batch_size):
+                j_end = min(total_jobs, j_start + batch_size)
+                B_len = j_end - j_start
+                j_idx = torch.arange(j_start, j_end, device=device, dtype=torch.long)
+                uids_t = torch.div(j_idx, n_orient, rounding_mode="floor")
+                oids_t = j_idx % n_orient
 
-            # Check if ANY map in this chunk can possibly beat current best_errors
-            active_mask = np.zeros(len(batch_ids), dtype=bool)
-            for _, _, _, min_sm, max_sm in prepared:
-                sb = frame_sums[batch_ids]
-                lb = np.where(sb < min_sm, min_sm - sb, np.where(sb > max_sm, sb - max_sm, 0.0))
-                active_mask |= lb < best_errors[batch_ids]
+                # Build all bipolar templates directly on GPU (zero CPU loop!)
+                v_sel = v_g[oids_t]
+                u_sel = u_g[oids_t]
+                val_sel = valid_g[oids_t]
+                b_rot = frames_g[uids_t[:, None, None], v_sel, u_sel].to(torch.float32) * val_sel
+                T_t = val_sel - 2.0 * b_rot
+                S_B_t = b_rot.sum(dim=(1, 2))
+                S_W_t = sw_g[oids_t]
+                F_T_conj = torch.fft.rfft2(T_t, s=(eff_H, eff_W)).conj()
+                del b_rot, T_t
 
-            if not np.any(active_mask):
-                continue
+                norm_rates = torch.empty((n_maps, B_len), device=device, dtype=torch.float32)
+                norm_idxs = torch.empty((n_maps, B_len), device=device, dtype=torch.long)
+                if allow_invert:
+                    inv_rates = torch.empty((n_maps, B_len), device=device, dtype=torch.float32)
+                    inv_idxs = torch.empty((n_maps, B_len), device=device, dtype=torch.long)
 
-            sub_ids = batch_ids[active_mask]
-            B_t = torch.from_numpy(unique_frames[sub_ids]).to(
-                device=device, dtype=torch.float32
-            )
-            S_B_t = torch.from_numpy(frame_sums[sub_ids]).to(
-                device=device, dtype=torch.float32
-            )
-            F_B_conj = torch.fft.rfft2(B_t, s=(H, W)).conj()
-            del B_t
+                for m_idx, F_M in enumerate(prepared_F_M):
+                    R = torch.fft.irfft2(F_M.unsqueeze(0) * F_T_conj, s=(eff_H, eff_W))
+                    R_flat = R[:, :out_H, :out_W].reshape(B_len, -1)
+                    min_v, min_i = torch.min(R_flat, dim=1)
+                    norm_rates[m_idx] = (S_B_t + min_v) / S_W_t
+                    norm_idxs[m_idx] = min_i
+                    if allow_invert:
+                        max_v, max_i = torch.max(R_flat, dim=1)
+                        inv_rates[m_idx] = (S_W_t - S_B_t - max_v) / S_W_t
+                        inv_idxs[m_idx] = max_i
+                    del R, R_flat
 
-            for spec, F_M, S_M, min_sm, max_sm in prepared:
-                sb_sub = frame_sums[sub_ids]
-                lb_sub = np.where(
-                    sb_sub < min_sm,
-                    min_sm - sb_sub,
-                    np.where(sb_sub > max_sm, sb_sub - max_sm, 0.0),
-                )
-                keep = lb_sub < best_errors[sub_ids]
-                if not np.any(keep):
-                    continue
+                del F_T_conj
 
-                if np.all(keep):
-                    F_sel = F_B_conj
-                    S_B_sel = S_B_t
-                    eval_ids = sub_ids
-                else:
-                    keep_t = torch.from_numpy(keep).to(device=device)
-                    F_sel = F_B_conj[keep_t]
-                    S_B_sel = S_B_t[keep_t]
-                    eval_ids = sub_ids[keep]
+                # Single batched GPU -> CPU sync for the entire (n_maps x B_len) batch!
+                norm_rates_np = norm_rates.cpu().numpy()
+                norm_idxs_np = norm_idxs.cpu().numpy()
+                if allow_invert:
+                    inv_rates_np = inv_rates.cpu().numpy()
+                    inv_idxs_np = inv_idxs.cpu().numpy()
 
-                C = torch.fft.irfft2(F_M.unsqueeze(0) * F_sel, s=(H, W))
-                C = torch.round(C[:, :out_H, :out_W])
-                D = S_M.unsqueeze(0) + S_B_sel[:, None, None] - 2.0 * C
-                flat_D = D.reshape(len(eval_ids), -1)
-                min_vals, flat_idxs = torch.min(flat_D, dim=1)
+                half_bw = (bw - 1) * 0.5
+                half_bh = (bh - 1) * 0.5
+                min_dist = 12.0 * coarse_factor
 
-                min_vals_np = min_vals.cpu().numpy()
-                flat_idxs_np = flat_idxs.cpu().numpy()
+                # Fast CPU pool update: skip immediately if rate >= current worst in pool
+                for k in range(B_len):
+                    j = j_start + k
+                    uid = j // n_orient
+                    oid = j % n_orient
+                    pool = candidate_pools[uid]
+                    worst_rate = pool[-1].err_rate if len(pool) >= topk else 1.0
+                    ang = angs[oid]
+                    fl = flips[oid]
 
-                for j, frame_idx in enumerate(eval_ids):
-                    err = float(min_vals_np[j])
-                    if err < best_errors[frame_idx]:
-                        best_errors[frame_idx] = err
-                        best_specs[frame_idx] = spec
-                        y0, x0 = divmod(int(flat_idxs_np[j]), out_W)
-                        best_coords[frame_idx] = (x0, y0)
+                    col_norm = norm_rates_np[:, k]
+                    if col_norm.min() < worst_rate + 0.02:
+                        for m_idx in np.flatnonzero(col_norm < worst_rate + 0.02):
+                            rate = float(col_norm[m_idx])
+                            y0, x0 = divmod(int(norm_idxs_np[m_idx, k]), out_W)
+                            cx_eff = x0 + half_bw
+                            cy_eff = y0 + half_bh
+                            if coarse_factor == 2:
+                                cx = (cx_eff + 0.5) * 2.0 - 0.5
+                                cy = (cy_eff + 0.5) * 2.0 - 0.5
+                            else:
+                                cx, cy = cx_eff, cy_eff
+                            insert_candidate(
+                                pool,
+                                Candidate(
+                                    err_rate=rate,
+                                    spec=chunk_specs[int(m_idx)],
+                                    cx=cx,
+                                    cy=cy,
+                                    angle=ang,
+                                    flip_h=fl,
+                                    inverted=False,
+                                    coarse_step=coarse_factor,
+                                ),
+                                topk=topk,
+                                min_dist_px=min_dist,
+                            )
+                            if len(pool) >= topk:
+                                worst_rate = pool[-1].err_rate
 
-            del F_B_conj, S_B_t
+                    if allow_invert:
+                        col_inv = inv_rates_np[:, k]
+                        if col_inv.min() < worst_rate + 0.02:
+                            for m_idx in np.flatnonzero(col_inv < worst_rate + 0.02):
+                                rate = float(col_inv[m_idx])
+                                y0, x0 = divmod(int(inv_idxs_np[m_idx, k]), out_W)
+                                cx_eff = x0 + half_bw
+                                cy_eff = y0 + half_bh
+                                if coarse_factor == 2:
+                                    cx = (cx_eff + 0.5) * 2.0 - 0.5
+                                    cy = (cy_eff + 0.5) * 2.0 - 0.5
+                                else:
+                                    cx, cy = cx_eff, cy_eff
+                                insert_candidate(
+                                    pool,
+                                    Candidate(
+                                        err_rate=rate,
+                                        spec=chunk_specs[int(m_idx)],
+                                        cx=cx,
+                                        cy=cy,
+                                        angle=ang,
+                                        flip_h=fl,
+                                        inverted=True,
+                                        coarse_step=coarse_factor,
+                                    ),
+                                    topk=topk,
+                                    min_dist_px=min_dist,
+                                )
+                                if len(pool) >= topk:
+                                    worst_rate = pool[-1].err_rate
 
-        del prepared
+        del prepared_F_M
         if device.type == "cuda":
             torch.cuda.empty_cache()
+
+    del frames_g, gpu_buckets
 
 
 @torch.inference_mode()
-def match_group_coarse_to_fine(
-    group_specs: list[LunarMapSpec],
-    unique_frames: np.ndarray,
-    frame_sums: np.ndarray,
-    best_errors: np.ndarray,
-    best_specs: list[LunarMapSpec | None],
-    best_coords: np.ndarray,
-    device: torch.device,
-    topk: int = 32,
-) -> None:
-    """2x coarse-to-fine GPU FFT screening + exact full-res 3x3 neighborhood verification.
+def evaluate_pose_batch_gpu(
+    M_t: torch.Tensor,
+    target_t: torch.Tensor,
+    du_base: torch.Tensor,
+    dv_base: torch.Tensor,
+    cxs: torch.Tensor,
+    cys: torch.Tensor,
+    angles_deg: torch.Tensor,
+    flip_h: bool,
+    inverted: bool,
+) -> torch.Tensor:
+    """Evaluate exact binary Hamming error for a batch of (cx, cy, angle) poses via grid_sample.
 
-    ~4x faster on huge s1 maps (8192x4096 / 5760x2880) while preserving exact
-    binary Hamming error verification around the top-K coarse candidates.
+    Args:
+        M_t: (1, 1, H, W) float32 binary {0.0, 1.0} map tensor on GPU/CPU.
+        target_t: (h, w) uint8 {0, 1} target frame tensor.
+        du_base, dv_base: (h, w) float32 centered coordinates (u - uc, v - vc).
+        cxs, cys, angles_deg: (K,) float32 pose parameters.
+
+    Returns:
+        errors: (K,) int32 exact pixel mismatch counts (out-of-bounds poses set to 10^9).
     """
-    N, h, w = unique_frames.shape
-    total_pixels = h * w
-    h2, w2 = h // 2, w // 2
+    _, _, H, W = M_t.shape
+    K = cxs.shape[0]
+    h, w = du_base.shape
 
-    sample_map = load_binary_uint8(group_specs[0].binary_path)
-    H, W = sample_map.shape
-    H2, W2 = H // 2, W // 2
-    out_H, out_W = H - h + 1, W - w + 1
-    out_H2, out_W2 = H2 - h2 + 1, W2 - w2 + 1
-    if out_H <= 0 or out_W <= 0 or out_H2 <= 0 or out_W2 <= 0:
-        return
+    rad = angles_deg * (math.pi / 180.0)
+    ca = torch.cos(rad)[:, None, None]  # (K, 1, 1)
+    sa = torch.sin(rad)[:, None, None]  # (K, 1, 1)
 
-    maps_per_chunk, batch_size = choose_chunk_and_batch(H, W, device, coarse=True)
+    du = (-du_base if flip_h else du_base)[None, :, :]  # (1, h, w)
+    dv = dv_base[None, :, :]  # (1, h, w)
 
-    pure_black_idx = np.flatnonzero(frame_sums == 0)
-    pure_white_idx = np.flatnonzero(frame_sums == total_pixels)
-    normal_idx = np.flatnonzero((frame_sums > 0) & (frame_sums < total_pixels))
+    x_map = cxs[:, None, None] + du * ca - dv * sa
+    y_map = cys[:, None, None] + du * sa + dv * ca
 
-    # Precompute 2x2 block averages of all unique frames on CPU (tiny)
-    B_all = torch.from_numpy(unique_frames).to(dtype=torch.float32)
-    B2_all = F.avg_pool2d(B_all.unsqueeze(1), kernel_size=2, stride=2).squeeze(1)
-    S_B2_all = (B2_all * B2_all).sum(dim=(1, 2)).numpy()
-    B2_np = B2_all.numpy()
-    del B_all, B2_all
+    # Strict in-bounds check (all 4 corners inside [0, W-1] x [0, H-1])
+    rx = 0.5 * ((w - 1) * torch.abs(ca[:, 0, 0]) + (h - 1) * torch.abs(sa[:, 0, 0]))
+    ry = 0.5 * ((w - 1) * torch.abs(sa[:, 0, 0]) + (h - 1) * torch.abs(ca[:, 0, 0]))
+    in_bounds = (
+        (cxs >= rx)
+        & (cxs <= (W - 1.0) - rx)
+        & (cys >= ry)
+        & (cys <= (H - 1.0) - ry)
+    )
 
-    # 3x3 fine offset grid around (2*y2, 2*x2)
-    offsets_dy = torch.tensor([-1, -1, -1, 0, 0, 0, 1, 1, 1], device=device)
-    offsets_dx = torch.tensor([-1, 0, 1, -1, 0, 1, -1, 0, 1], device=device)
-    grid_y = torch.arange(h, device=device)
-    grid_x = torch.arange(w, device=device)
+    # Normalize to [-1, 1] matching align_corners=True
+    x_norm = 2.0 * x_map / (W - 1.0) - 1.0
+    y_norm = 2.0 * y_map / (H - 1.0) - 1.0
+    grid = torch.stack((x_norm, y_norm), dim=-1)  # (K, h, w, 2)
 
-    for chunk_start in range(0, len(group_specs), maps_per_chunk):
-        chunk_specs = group_specs[chunk_start : chunk_start + maps_per_chunk]
-        prepared = []
+    # Sample directly from M_t without copying M_t K times:
+    # Pack K grids along spatial height -> single (1, 1, K*h, w) grid_sample call!
+    grid_packed = grid.reshape(1, K * h, w, 2)
+    sampled = F.grid_sample(
+        M_t,
+        grid_packed,
+        mode="nearest",
+        padding_mode="border",
+        align_corners=True,
+    ).reshape(K, h, w)
 
-        for spec in chunk_specs:
-            M_np = load_binary_uint8(spec.binary_path)
-            M_u8 = torch.from_numpy(M_np).to(device=device)
-            M_f = M_u8.to(torch.float32)
+    sampled_bin = (sampled > 0.5).to(torch.uint8)
+    if inverted:
+        sampled_bin = 1 - sampled_bin
 
-            if len(pure_black_idx) > 0 or len(pure_white_idx) > 0:
-                S_M = compute_window_sums(M_f, h, w)
-                if len(pure_black_idx) > 0:
-                    flat_min = int(torch.argmin(S_M).item())
-                    err = float(S_M.view(-1)[flat_min].item())
-                    y0, x0 = divmod(flat_min, out_W)
-                    for idx in pure_black_idx:
-                        if err < best_errors[idx]:
-                            best_errors[idx] = err
-                            best_specs[idx] = spec
-                            best_coords[idx] = (x0, y0)
-                if len(pure_white_idx) > 0:
-                    flat_max = int(torch.argmax(S_M).item())
-                    err = float(total_pixels) - float(S_M.view(-1)[flat_max].item())
-                    y0, x0 = divmod(flat_max, out_W)
-                    for idx in pure_white_idx:
-                        if err < best_errors[idx]:
-                            best_errors[idx] = err
-                            best_specs[idx] = spec
-                            best_coords[idx] = (x0, y0)
-                del S_M
+    errs = (sampled_bin != target_t.unsqueeze(0)).sum(dim=(1, 2), dtype=torch.int32)
+    errs = torch.where(in_bounds, errs, torch.full_like(errs, 1_000_000_000))
+    return errs
 
-            if len(normal_idx) > 0:
-                M2 = F.avg_pool2d(
-                    M_f.unsqueeze(0).unsqueeze(0), kernel_size=2, stride=2
-                ).squeeze(0).squeeze(0)
-                S_M2 = compute_box_sums_float(M2 * M2, h2, w2)
-                F_M2 = torch.fft.rfft2(M2)
-                prepared.append((spec, M_u8, F_M2, S_M2))
-                del M2
-            else:
-                del M_u8
-            del M_f
 
-        if not prepared or len(normal_idx) == 0:
-            if device.type == "cuda":
-                torch.cuda.empty_cache()
-            continue
+@torch.inference_mode()
+def stage2_refine_candidates(
+    candidate_pools: list[list[Candidate]],
+    unique_frames: np.ndarray,
+    device: torch.device,
+    angle_step: float,
+    fine_angle_step: float,
+) -> list[tuple[LunarMapSpec, float, float, float, bool, bool, int]]:
+    """Stage 2: Locally refine each frame's Top-K candidates in angle & position on native binary maps."""
+    U, h, w = unique_frames.shape
 
-        k_eff = min(topk, out_H2 * out_W2)
+    # Group all (uid, candidate) tasks by binary_path so each map is loaded to GPU once
+    tasks_by_map: dict[Path, list[tuple[int, Candidate]]] = defaultdict(list)
+    for uid, pool in enumerate(candidate_pools):
+        for cand in pool:
+            tasks_by_map[cand.spec.binary_path].append((uid, cand))
 
-        for b_start in range(0, len(normal_idx), batch_size):
-            sub_ids = normal_idx[b_start : b_start + batch_size]
-            B2_t = torch.from_numpy(B2_np[sub_ids]).to(device=device, dtype=torch.float32)
-            S_B2_t = torch.from_numpy(S_B2_all[sub_ids]).to(
-                device=device, dtype=torch.float32
+    v_grid, u_grid = torch.meshgrid(
+        torch.arange(h, device=device, dtype=torch.float32) - (h - 1) * 0.5,
+        torch.arange(w, device=device, dtype=torch.float32) - (w - 1) * 0.5,
+        indexing="ij",
+    )
+
+    best_final: list[tuple[LunarMapSpec, float, float, float, bool, bool, int] | None] = [
+        None
+    ] * U
+
+    # Pre-upload unique frames (tiny: 6369 * 96 * 128 ~ 78 MB uint8!)
+    frames_t = torch.from_numpy(unique_frames).to(device=device, dtype=torch.uint8)
+
+    do_fine_angle = angle_step > 0 and fine_angle_step > 0
+    if do_fine_angle:
+        half_span = angle_step * 0.5
+        n_steps = max(1, int(round(angle_step / fine_angle_step)))
+        angle_offsets = torch.linspace(
+            -half_span, half_span, n_steps + 1, device=device, dtype=torch.float32
+        )
+    else:
+        angle_offsets = torch.tensor([0.0], device=device, dtype=torch.float32)
+
+    pbar = tqdm(
+        sorted(tasks_by_map.items(), key=lambda kv: str(kv[0])),
+        desc="Stage 2 fine refinement",
+        unit="map",
+    )
+    for bin_path, tasks in pbar:
+        M_np = load_binary_uint8(bin_path)
+        M_t = (
+            torch.from_numpy(M_np)
+            .to(device=device, dtype=torch.float32)
+            .unsqueeze(0)
+            .unsqueeze(0)
+        )
+        H, W = M_np.shape
+
+        for uid, cand in tasks:
+            target_t = frames_t[uid]
+
+            # Clamp initial center strictly inside valid bounds for cand.angle
+            rx0, ry0 = rotated_half_extents(w, h, cand.angle)
+            cx0 = min(max(cand.cx, rx0), W - 1.0 - rx0)
+            cy0 = min(max(cand.cy, ry0), H - 1.0 - ry0)
+
+            # Pass 2a: Continuous fine angle sweep at (cx0, cy0)
+            test_angles = (cand.angle + angle_offsets) % 360.0
+            n_a = test_angles.shape[0]
+            cxs_a = torch.full((n_a,), cx0, device=device, dtype=torch.float32)
+            cys_a = torch.full((n_a,), cy0, device=device, dtype=torch.float32)
+            errs_a = evaluate_pose_batch_gpu(
+                M_t, target_t, u_grid, v_grid, cxs_a, cys_a, test_angles,
+                cand.flip_h, cand.inverted,
             )
-            B_u8 = torch.from_numpy(unique_frames[sub_ids]).to(device=device)
-            F_B2_conj = torch.fft.rfft2(B2_t, s=(H2, W2)).conj()
-            del B2_t
+            best_a_idx = int(torch.argmin(errs_a).item())
+            best_angle = float(test_angles[best_a_idx].item())
+            best_cx, best_cy = cx0, cy0
+            best_err = int(errs_a[best_a_idx].item())
 
-            for spec, M_u8, F_M2, S_M2 in prepared:
-                C2 = torch.fft.irfft2(F_M2.unsqueeze(0) * F_B2_conj, s=(H2, W2))
-                C2 = C2[:, :out_H2, :out_W2]
-                D2 = S_M2.unsqueeze(0) + S_B2_t[:, None, None] - 2.0 * C2
-                flat_D2 = D2.reshape(len(sub_ids), -1)
+            # Pass 2b: Local position shift x sub-degree angle polish
+            shift_rad = 3 if cand.coarse_step >= 2 else 2
+            shifts = torch.arange(
+                -shift_rad, shift_rad + 1, device=device, dtype=torch.float32
+            )
+            sub_ang_offsets = (
+                torch.tensor([-0.5, 0.0, 0.5], device=device, dtype=torch.float32)
+                if do_fine_angle and fine_angle_step >= 1.0
+                else torch.tensor([0.0], device=device, dtype=torch.float32)
+            )
+            dy_m, dx_m, da_m = torch.meshgrid(
+                shifts, shifts, sub_ang_offsets, indexing="ij"
+            )
+            cxs_b = (best_cx + dx_m).reshape(-1)
+            cys_b = (best_cy + dy_m).reshape(-1)
+            angs_b = (best_angle + da_m).reshape(-1) % 360.0
 
-                _, top_idxs = torch.topk(flat_D2, k=k_eff, dim=1, largest=False)
-                top_y2 = torch.div(top_idxs, out_W2, rounding_mode="floor")
-                top_x2 = top_idxs % out_W2
+            errs_b = evaluate_pose_batch_gpu(
+                M_t, target_t, u_grid, v_grid, cxs_b, cys_b, angs_b,
+                cand.flip_h, cand.inverted,
+            )
+            best_b_idx = int(torch.argmin(errs_b).item())
+            err_b = int(errs_b[best_b_idx].item())
+            if err_b < best_err:
+                best_err = err_b
+                best_cx = float(cxs_b[best_b_idx].item())
+                best_cy = float(cys_b[best_b_idx].item())
+                best_angle = float(angs_b[best_b_idx].item())
 
-                # Expand each coarse candidate into 3x3 fine positions clamped to valid bounds
-                cand_y = (top_y2.unsqueeze(-1) * 2 + offsets_dy).clamp(0, out_H - 1).reshape(len(sub_ids), -1)
-                cand_x = (top_x2.unsqueeze(-1) * 2 + offsets_dx).clamp(0, out_W - 1).reshape(len(sub_ids), -1)
+            cur = best_final[uid]
+            if cur is None or best_err < cur[6]:
+                best_final[uid] = (
+                    cand.spec,
+                    best_cx,
+                    best_cy,
+                    best_angle,
+                    cand.flip_h,
+                    cand.inverted,
+                    best_err,
+                )
 
-                # Exact full-resolution binary Hamming verification on GPU
-                for j, frame_idx in enumerate(sub_ids):
-                    ys = cand_y[j]  # (C,)
-                    xs = cand_x[j]  # (C,)
-                    patches = M_u8[
-                        ys[:, None, None] + grid_y[None, :, None],
-                        xs[:, None, None] + grid_x[None, None, :],
-                    ]  # (C, h, w)
-                    errs = (patches != B_u8[j].unsqueeze(0)).sum(dim=(1, 2))
-                    best_c = int(torch.argmin(errs).item())
-                    err = float(errs[best_c].item())
-                    if err < best_errors[frame_idx]:
-                        best_errors[frame_idx] = err
-                        best_specs[frame_idx] = spec
-                        best_coords[frame_idx] = (
-                            int(xs[best_c].item()),
-                            int(ys[best_c].item()),
-                        )
-
-            del F_B2_conj, S_B2_t, B_u8
-
-        del prepared
+        del M_t
         if device.type == "cuda":
             torch.cuda.empty_cache()
+
+    del frames_t
+    out: list[tuple[LunarMapSpec, float, float, float, bool, bool, int]] = []
+    for uid, item in enumerate(best_final):
+        if item is None:
+            raise RuntimeError(f"Refinement failed to find valid pose for unique frame {uid}")
+        out.append(item)
+    return out
 
 
 def load_source_lunar_maps() -> dict[str, tuple[np.ndarray, tuple[int, int]]]:
@@ -455,39 +752,65 @@ def load_source_lunar_maps() -> dict[str, tuple[np.ndarray, tuple[int, int]]]:
 
 
 def crop_real_lunar_patch(
-    record: dict[str, int | float | str],
+    record: dict[str, int | float | str | bool],
     source_cache: dict[str, tuple[np.ndarray, tuple[int, int]]],
     out_size: tuple[int, int] | None = None,
 ) -> np.ndarray:
-    """Cut the matched region from the original high-resolution lunar map.
+    """Cut the matched rotated/mirrored/inverted region from the real high-res lunar map.
 
-    For ``color`` (lroc_color_poles_8k.tif), returns a uint8 BGR crop.
-    For ``ldem`` (ldem_16.tif float32 km), normalizes the crop to uint8 grayscale
-    (using local contrast stretching with a safe epsilon) so terrain craters are
-    clearly visible.
+    Uses the exact same canonical affine transform as matching, with a tight
+    ROI extraction so arbitrary rotation on an 8K map takes < 1 ms and produces
+    zero black borders.
     """
     kind = str(record["map_kind"])
-    src, _ = source_cache[kind]
-    x = int(record["orig_x"])
-    y = int(record["orig_y"])
-    w = int(record["orig_w"])
-    h = int(record["orig_h"])
-    patch = src[y : y + h, x : x + w]
+    src, (W, H) = source_cache[kind]
+
+    orig_cx = float(record["orig_cx"])
+    orig_cy = float(record["orig_cy"])
+    orig_w = int(record["orig_w"])
+    orig_h = int(record["orig_h"])
+    angle = float(record["angle"])
+    flip_h = bool(record["flip_h"])
+    inverted = bool(record["inverted"])
+
+    rx, ry = rotated_half_extents(orig_w, orig_h, angle)
+    x0 = max(0, int(math.floor(orig_cx - rx)) - 4)
+    y0 = max(0, int(math.floor(orig_cy - ry)) - 4)
+    x1 = min(W, int(math.ceil(orig_cx + rx)) + 5)
+    y1 = min(H, int(math.ceil(orig_cy + ry)) + 5)
+
+    roi = src[y0:y1, x0:x1]
+    A = build_patch_to_map_affine(
+        orig_cx - x0, orig_cy - y0, orig_w, orig_h, angle, flip_h
+    )
+    interp = cv2.INTER_LINEAR if kind == "ldem" else cv2.INTER_CUBIC
+    warped = cv2.warpAffine(
+        roi,
+        A,
+        (orig_w, orig_h),
+        flags=interp | cv2.WARP_INVERSE_MAP,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
 
     if kind == "ldem":
-        p_min = float(np.nanmin(patch))
-        p_max = float(np.nanmax(patch))
+        p_min = float(np.nanmin(warped))
+        p_max = float(np.nanmax(warped))
         if p_max - p_min > 1e-6:
-            norm = (patch - p_min) / (p_max - p_min) * 255.0
+            norm = (warped - p_min) / (p_max - p_min) * 255.0
         else:
-            norm = np.zeros_like(patch, dtype=np.float32)
+            norm = np.zeros_like(warped, dtype=np.float32)
         patch_vis = np.clip(norm, 0, 255).astype(np.uint8)
     else:
-        patch_vis = patch.copy()
+        patch_vis = np.clip(warped, 0, 255).astype(np.uint8)
+
+    if inverted:
+        patch_vis = 255 - patch_vis
 
     if out_size is not None and (patch_vis.shape[1], patch_vis.shape[0]) != out_size:
-        interp = cv2.INTER_AREA if patch_vis.shape[1] > out_size[0] else cv2.INTER_CUBIC
-        patch_vis = cv2.resize(patch_vis, out_size, interpolation=interp)
+        resize_interp = (
+            cv2.INTER_AREA if patch_vis.shape[1] > out_size[0] else cv2.INTER_CUBIC
+        )
+        patch_vis = cv2.resize(patch_vis, out_size, interpolation=resize_interp)
 
     return patch_vis
 
@@ -496,19 +819,19 @@ def verify_and_export(
     frame_paths: list[Path],
     frame_to_unique: list[int],
     unique_frames: np.ndarray,
-    best_specs: list[LunarMapSpec | None],
-    best_coords: np.ndarray,
+    refined_results: list[tuple[LunarMapSpec, float, float, float, bool, bool, int]],
     output_dir: Path,
     meta_path: Path,
     save_binary: bool,
     save_real: bool,
     real_dir: Path,
     elapsed_sec: float,
+    stage1_sec: float,
+    stage2_sec: float,
     device_name: str,
-    mode: str,
-    scales: list[int],
-) -> list[dict[str, int | float | str]]:
-    """Verify exact pixel error against winning binary maps, write images & JSON metadata."""
+    config_info: dict[str, object],
+) -> list[dict[str, int | float | str | bool]]:
+    """Verify exact OpenCV warpAffine binary patches, export PNGs & matches.json."""
     output_dir.mkdir(parents=True, exist_ok=True)
     if save_real:
         real_dir.mkdir(parents=True, exist_ok=True)
@@ -516,53 +839,55 @@ def verify_and_export(
     _, h, w = unique_frames.shape
     total_pixels = h * w
 
-    # Group unique frames by winning binary map so each winning PNG is read only once
-    map_to_unique_ids: dict[Path, list[int]] = defaultdict(list)
-    for uid, spec in enumerate(best_specs):
-        if spec is None:
-            raise RuntimeError(f"No match found for unique frame index {uid}")
-        map_to_unique_ids[spec.binary_path].append(uid)
+    # Group by winning binary map so each winning PNG is read once
+    map_to_uids: dict[Path, list[int]] = defaultdict(list)
+    for uid, (spec, *_) in enumerate(refined_results):
+        map_to_uids[spec.binary_path].append(uid)
 
-    exact_errors = np.zeros(len(best_specs), dtype=np.int64)
+    exact_errors = np.zeros(len(refined_results), dtype=np.int64)
     winning_patches: dict[int, np.ndarray] = {}
 
-    for bin_path, uids in map_to_unique_ids.items():
+    for bin_path, uids in map_to_uids.items():
         M_bin = load_binary_uint8(bin_path)
         for uid in uids:
-            x, y = int(best_coords[uid, 0]), int(best_coords[uid, 1])
-            patch = M_bin[y : y + h, x : x + w]
+            _, cx, cy, angle, flip_h, inverted, _ = refined_results[uid]
+            patch = sample_binary_patch_exact(
+                M_bin, cx, cy, w, h, angle, flip_h, inverted
+            )
             exact_errors[uid] = int(np.count_nonzero(patch != unique_frames[uid]))
             if save_binary:
                 winning_patches[uid] = patch * 255
 
-    # Native source dimensions (needed for metadata even if save_real is False)
     source_cache = load_source_lunar_maps() if save_real else {}
     source_dims: dict[str, tuple[int, int]] = {}
     for kind, src_path in SOURCE_MAPS.items():
         if kind in source_cache:
             source_dims[kind] = source_cache[kind][1]
         elif src_path.exists():
-            # Read header dimensions quickly via PIL if available, else cv2
             from PIL import Image
 
             Image.MAX_IMAGE_PIXELS = None
             with Image.open(src_path) as im:
                 source_dims[kind] = (int(im.size[0]), int(im.size[1]))
 
-    records: list[dict[str, int | float | str]] = []
+    records: list[dict[str, int | float | str | bool]] = []
     for frame_path, uid in zip(frame_paths, frame_to_unique):
-        spec = best_specs[uid]
-        assert spec is not None
-        x, y = int(best_coords[uid, 0]), int(best_coords[uid, 1])
+        spec, cx, cy, angle, flip_h, inverted, _ = refined_results[uid]
         scale = spec.scale
         err = int(exact_errors[uid])
         acc = 1.0 - err / total_pixels
         orig_map_w, orig_map_h = source_dims.get(spec.kind, (0, 0))
 
+        # Exact pixel-center mapping from downscale level `scale` to native TIFF
+        orig_cx = (cx + 0.5) * scale - 0.5
+        orig_cy = (cy + 0.5) * scale - 0.5
+        orig_w = w * scale
+        orig_h = h * scale
+
         m_idx = re.search(r"(\d+)", frame_path.stem)
         frame_index = int(m_idx.group(1)) if m_idx else -1
 
-        rec: dict[str, int | float | str] = {
+        rec: dict[str, int | float | str | bool] = {
             "frame": frame_path.name,
             "frame_index": frame_index,
             "map_kind": spec.kind,
@@ -570,14 +895,17 @@ def verify_and_export(
             "binary_map": spec.binary_path.as_posix(),
             "quantile": spec.quantile,
             "scale": scale,
-            "x": x,
-            "y": y,
+            "cx": round(cx, 3),
+            "cy": round(cy, 3),
             "w": w,
             "h": h,
-            "orig_x": x * scale,
-            "orig_y": y * scale,
-            "orig_w": w * scale,
-            "orig_h": h * scale,
+            "angle": round(angle % 360.0, 3),
+            "flip_h": bool(flip_h),
+            "inverted": bool(inverted),
+            "orig_cx": round(orig_cx, 3),
+            "orig_cy": round(orig_cy, 3),
+            "orig_w": orig_w,
+            "orig_h": orig_h,
             "orig_map_width": orig_map_w,
             "orig_map_height": orig_map_h,
             "error": err,
@@ -596,13 +924,14 @@ def verify_and_export(
     accs = [float(r["accuracy"]) for r in records]
     scale_counts = Counter(int(r["scale"]) for r in records)
     kind_counts = Counter(str(r["map_kind"]) for r in records)
+    flip_count = sum(1 for r in records if bool(r["flip_h"]))
+    invert_count = sum(1 for r in records if bool(r["inverted"]))
 
     payload = {
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "device": device_name,
-        "mode": mode,
+        "config": config_info,
         "frame_size": {"width": w, "height": h},
-        "scales_searched": scales,
         "sources": {
             k: {
                 "path": p.as_posix(),
@@ -613,12 +942,16 @@ def verify_and_export(
         },
         "summary": {
             "num_frames": len(records),
-            "unique_frames": len(best_specs),
+            "unique_frames": len(refined_results),
             "mean_accuracy": round(float(np.mean(accs)), 6),
             "min_accuracy": round(float(np.min(accs)), 6),
             "max_accuracy": round(float(np.max(accs)), 6),
             "scale_distribution": {f"s{k}": v for k, v in sorted(scale_counts.items())},
             "kind_distribution": dict(sorted(kind_counts.items())),
+            "flipped_frames": flip_count,
+            "inverted_frames": invert_count,
+            "stage1_seconds": round(stage1_sec, 3),
+            "stage2_seconds": round(stage2_sec, 3),
             "elapsed_seconds": round(elapsed_sec, 3),
         },
         "matches": records,
@@ -633,7 +966,7 @@ def verify_and_export(
 
 def save_comparison_preview(
     frame_path: Path,
-    record: dict[str, int | float | str],
+    record: dict[str, int | float | str | bool],
     binary_moon_path: Path,
     preview_path: Path,
 ) -> None:
@@ -654,18 +987,25 @@ def save_comparison_preview(
     else:
         real_vis = real_patch
 
-    fig, axes = plt.subplots(1, 4, figsize=(16, 4))
+    tags = [f"{record['angle']}°"]
+    if record["flip_h"]:
+        tags.append("flip")
+    if record["inverted"]:
+        tags.append("inv")
+    pose_str = ", ".join(tags)
+
+    fig, axes = plt.subplots(1, 4, figsize=(17, 4.2))
     axes[0].imshow(target, cmap="gray", vmin=0, vmax=1)
     axes[0].set_title(f"Target ({frame_path.name})")
 
     axes[1].imshow(binary_moon, cmap="gray", vmin=0, vmax=1)
     axes[1].set_title(
-        f"Binary ({record['map_kind']}/s{record['scale']}/{record['quantile']})"
+        f"Binary ({record['map_kind']}/s{record['scale']}/{record['quantile']})\n[{pose_str}]"
     )
 
     axes[2].imshow(real_vis, cmap="gray" if real_vis.ndim == 2 else None)
     axes[2].set_title(
-        f"Real Moon ({record['orig_w']}x{record['orig_h']})"
+        f"Real Moon ({record['orig_w']}x{record['orig_h']})\n[{pose_str}]"
     )
 
     axes[3].imshow(diff, cmap="gray", vmin=0, vmax=1)
@@ -701,7 +1041,10 @@ def resolve_frame_paths(args: argparse.Namespace) -> list[Path]:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="GPU-accelerated multi-scale lunar surface matching for Bad Apple!!."
+        description=(
+            "GPU-accelerated multi-scale lunar matching with inversion, "
+            "mirroring, and continuous arbitrary-angle rotation (Scheme A)."
+        )
     )
     parser.add_argument(
         "--frame",
@@ -766,22 +1109,44 @@ def parse_args() -> argparse.Namespace:
         help="Optional subset of pyramid scales to search, e.g. 1 2 4 8 16 (default: all)",
     )
     parser.add_argument(
+        "--angle-step",
+        type=float,
+        default=30.0,
+        help="Stage 1 coarse rotation step in degrees (default: 30.0 -> 12 angles; 0 disables rotation)",
+    )
+    parser.add_argument(
+        "--fine-angle-step",
+        type=float,
+        default=1.0,
+        help="Stage 2 fine rotation step in degrees (default: 1.0, plus 0.5° polish; 0 disables)",
+    )
+    parser.add_argument(
+        "--no-flip",
+        action="store_true",
+        help="Disable horizontal mirroring (enabled by default)",
+    )
+    parser.add_argument(
+        "--no-invert",
+        action="store_true",
+        help="Disable lunar polarity inversion (enabled by default)",
+    )
+    parser.add_argument(
+        "--topk",
+        type=int,
+        default=16,
+        help="Number of diverse Stage 1 candidates per frame refined in Stage 2 (default: 16)",
+    )
+    parser.add_argument(
+        "--s1-exact",
+        action="store_true",
+        help="Run Stage 1 on native s1 size instead of 2x coarse screening (slower, Stage 2 still refines on native s1)",
+    )
+    parser.add_argument(
         "--device",
         type=str,
         choices=("auto", "cuda", "cpu"),
         default="auto",
         help="Compute device (default: auto -> use CUDA GPU if available)",
-    )
-    parser.add_argument(
-        "--fast",
-        action="store_true",
-        help="Use 2x coarse-to-fine GPU FFT screening + exact fine verification on large s1 maps",
-    )
-    parser.add_argument(
-        "--topk",
-        type=int,
-        default=32,
-        help="Coarse candidates per map when --fast is enabled (default: 32)",
     )
     parser.add_argument(
         "--no-save-binary",
@@ -828,11 +1193,14 @@ def main() -> None:
             "Run `python preprocess.py` first."
         )
 
+    allow_flip = not args.no_flip
+    allow_invert = not args.no_invert
+    orientations = build_coarse_orientations(args.angle_step, allow_flip)
+
     # Load and deduplicate target frames
     unique_list: list[np.ndarray] = []
     hash_to_uid: dict[str, int] = {}
     frame_to_unique: list[int] = []
-
     for fp in frame_paths:
         arr = load_binary_uint8(fp)
         digest = hashlib.md5(arr.tobytes()).hexdigest()
@@ -844,92 +1212,103 @@ def main() -> None:
         frame_to_unique.append(uid)
 
     unique_frames = np.stack(unique_list, axis=0)  # (U, h, w) uint8 {0, 1}
-    frame_sums = unique_frames.reshape(len(unique_list), -1).sum(axis=1).astype(np.float32)
 
-    # Group lunar maps by (kind, scale)
-    groups: list[tuple[tuple[int, str], list[LunarMapSpec]]] = []
+    # Group lunar maps by (scale, kind), coarse scales first
     by_key: dict[tuple[int, str], list[LunarMapSpec]] = defaultdict(list)
     for spec in map_specs:
         by_key[(spec.scale, spec.kind)].append(spec)
-    # Process small (coarse) scales first -> tighter lower bounds for larger scales
-    for key in sorted(by_key.keys(), key=lambda k: (-k[0], k[1])):
-        groups.append((key, by_key[key]))
-
+    groups = [
+        (key, by_key[key]) for key in sorted(by_key.keys(), key=lambda k: (-k[0], k[1]))
+    ]
     scales_searched = sorted({s.scale for s in map_specs})
-    mode = "coarse-to-fine" if args.fast else "exact"
 
     print(
-        f"Device: {device_name} | Mode: {mode} | "
-        f"Frames: {len(frame_paths)} ({len(unique_list)} unique) | "
-        f"Maps: {len(map_specs)} across scales {scales_searched}"
+        f"Device: {device_name} | Frames: {len(frame_paths)} ({len(unique_list)} unique) | "
+        f"Maps: {len(map_specs)} across scales {scales_searched}\n"
+        f"Scheme A -> coarse_step={args.angle_step}°, fine_step={args.fine_angle_step}°, "
+        f"orientations={len(orientations)} (flip={allow_flip}), invert={allow_invert} "
+        f"(effective {len(orientations) * (2 if allow_invert else 1)}x coarse poses), topk={args.topk}"
     )
 
-    best_errors = np.full(len(unique_list), np.inf, dtype=np.float64)
-    best_specs: list[LunarMapSpec | None] = [None] * len(unique_list)
-    best_coords = np.zeros((len(unique_list), 2), dtype=np.int64)  # (x, y)
+    candidate_pools: list[list[Candidate]] = [[] for _ in range(len(unique_list))]
 
     t0 = time.perf_counter()
-    pbar = tqdm(groups, desc="Matching pyramid levels", unit="group")
+    pbar = tqdm(groups, desc="Stage 1 global FFT", unit="group")
     for (scale, kind), group_specs in pbar:
-        pbar.set_postfix_str(f"{kind}/s{scale} ({len(group_specs)} maps)")
-        use_c2f = args.fast and scale == 1
-        if use_c2f:
-            match_group_coarse_to_fine(
-                group_specs=group_specs,
-                unique_frames=unique_frames,
-                frame_sums=frame_sums,
-                best_errors=best_errors,
-                best_specs=best_specs,
-                best_coords=best_coords,
-                device=device,
-                topk=args.topk,
-            )
-        else:
-            match_group_exact(
-                group_specs=group_specs,
-                unique_frames=unique_frames,
-                frame_sums=frame_sums,
-                best_errors=best_errors,
-                best_specs=best_specs,
-                best_coords=best_coords,
-                device=device,
-            )
+        coarse_factor = 1 if (scale != 1 or args.s1_exact) else 2
+        pbar.set_postfix_str(
+            f"{kind}/s{scale} ({len(group_specs)} maps, c={coarse_factor})"
+        )
+        stage1_search_group(
+            group_specs=group_specs,
+            unique_frames=unique_frames,
+            orientations=orientations,
+            candidate_pools=candidate_pools,
+            device=device,
+            topk=args.topk,
+            allow_invert=allow_invert,
+            coarse_factor=coarse_factor,
+        )
 
     if device.type == "cuda":
         torch.cuda.synchronize()
-    elapsed = time.perf_counter() - t0
+    t1 = time.perf_counter()
+
+    refined_results = stage2_refine_candidates(
+        candidate_pools=candidate_pools,
+        unique_frames=unique_frames,
+        device=device,
+        angle_step=args.angle_step,
+        fine_angle_step=args.fine_angle_step,
+    )
+
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    t2 = time.perf_counter()
 
     meta_path = args.meta if args.meta is not None else (args.output_dir / "matches.json")
+    config_info: dict[str, object] = {
+        "scheme": "A_coarse_fft_plus_continuous_refinement",
+        "scales_searched": scales_searched,
+        "coarse_angle_step": args.angle_step,
+        "fine_angle_step": args.fine_angle_step,
+        "allow_flip": allow_flip,
+        "allow_invert": allow_invert,
+        "topk": args.topk,
+        "s1_exact": args.s1_exact,
+    }
     records = verify_and_export(
         frame_paths=frame_paths,
         frame_to_unique=frame_to_unique,
         unique_frames=unique_frames,
-        best_specs=best_specs,
-        best_coords=best_coords,
+        refined_results=refined_results,
         output_dir=args.output_dir,
         meta_path=meta_path,
         save_binary=not args.no_save_binary,
         save_real=args.save_real,
         real_dir=args.real_dir,
-        elapsed_sec=elapsed,
+        elapsed_sec=t2 - t0,
+        stage1_sec=t1 - t0,
+        stage2_sec=t2 - t1,
         device_name=device_name,
-        mode=mode,
-        scales=scales_searched,
+        config_info=config_info,
     )
 
     accs = [float(r["accuracy"]) for r in records]
     print(
-        f"Done in {elapsed:.2f}s! Mean accuracy: {np.mean(accs) * 100:.2f}% "
+        f"Done in {t2 - t0:.2f}s (Stage1={t1 - t0:.2f}s, Stage2={t2 - t1:.2f}s)! "
+        f"Mean accuracy: {np.mean(accs) * 100:.2f}% "
         f"(min={np.min(accs) * 100:.2f}%, max={np.max(accs) * 100:.2f}%)"
     )
     if len(records) == 1:
         r = records[0]
         print(
             f"Best match for {r['frame']}: {r['binary_map']} "
-            f"@ ({r['x']}, {r['y']}) -> source {r['source_map']} "
-            f"[{r['orig_x']}:{r['orig_x'] + r['orig_w']}, {r['orig_y']}:{r['orig_y'] + r['orig_h']}] "
-            f"({r['orig_w']}x{r['orig_h']}), error={r['error']}/{r['total_pixels']} "
-            f"(acc={float(r['accuracy']) * 100:.2f}%)"
+            f"@ center=({r['cx']}, {r['cy']}), angle={r['angle']}°, "
+            f"flip_h={r['flip_h']}, inverted={r['inverted']} -> "
+            f"source {r['source_map']} center=({r['orig_cx']}, {r['orig_cy']}), "
+            f"size={r['orig_w']}x{r['orig_h']}, "
+            f"error={r['error']}/{r['total_pixels']} (acc={float(r['accuracy']) * 100:.2f}%)"
         )
         if args.save_preview is not None and not args.no_save_binary:
             save_comparison_preview(

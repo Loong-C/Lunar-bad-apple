@@ -118,23 +118,27 @@ python preprocess.py --scales 1 2 4 8 16 --quantiles 5 10 20 30 40 50 60 70 80 9
 
 ### 4. GPU 多尺度逐帧匹配与原数据记录 (`match.py`)
 
-利用 PyTorch CUDA 批量 2D FFT 互相关 + 积分图窗口和（含同尺度帧频谱 `F_B` 复用、显存分块、帧去重、纯黑/纯白帧短路、精确下界剪枝，以及无 GPU 时自动回退 CPU），在多尺度月表金字塔中搜索每帧误差最小的窗口，并将回切原始月表所需的完整元数据写入 `data/moon-chosen/matches.json`：
+采用**两阶段由粗到精方案（支持零成本反色 + 水平镜像 + 连续任意角度旋转）**：
+1. **Stage 1（全局 GPU 批量 FFT）**：为每个粗角度（默认每 `30°`，12 个角度）× 水平镜像构建三值旋转掩码模板 $T_\theta = W_\theta - 2 B_\theta \in \{-1, 0, +1\}$，单次 `irfft2` 即可同时求得精确有效区误差（`argmin`）与**零额外 FFT 成本的反色匹配**（`argmax`），跨全部 110 张多尺度金字塔图保留每帧 Top-16 空间多样化候选；
+2. **Stage 2（GPU 连续角度与位置精调）**：利用 `torch.nn.functional.grid_sample` 在原生二值图上对 Top-16 候选做 `±15°` 内 `1°` 细扫与局部平移 × `0.5°` 精调，最终精确回切原图无黑边。
 
 ```bash
-# 单帧调试（精确 GPU 搜索，并顺便导出真实月表切片）
+# 单帧测试（30° 粗搜 -> 0.5° 连续精调，含镜像与反色，并顺便导出真实月表切片）
 python match.py --frame 01000.png --save-real
 
-# 批量匹配全片 6,573 帧（精确 GPU 搜索）
+# 批量匹配全片 6,573 帧
 python match.py --all
 
-# 全片快速匹配（s1 启用 2× 由粗到精筛选 + 精确 3×3 全分辨率核验，速度提升 2~3×）
-python match.py --all --fast
+# 自定义粗角度步长或关闭镜像 / 反色
+python match.py --frame 01000.png --angle-step 15
+python match.py --frame 01000.png --no-flip --no-invert
 ```
 
-`data/moon-chosen/matches.json` 为每帧保留了可直接回切原图的精确字段：
+`data/moon-chosen/matches.json` 为每帧保留了可直接无黑边旋转回切真实月表原图的完整几何元数据：
 - `source_map`：`data/moon/lroc_color_poles_8k.tif` 或 `data/moon/ldem_16.tif`
-- `orig_x`, `orig_y`, `orig_w`, `orig_h`：原始高分辨率月表图上的精确像素切片区域（`x * scale`, `y * scale`, `w * scale`, `h * scale`）
-- `binary_map`, `map_kind`, `scale`, `quantile`, `x`, `y`, `error`, `accuracy`
+- `orig_cx`, `orig_cy`, `orig_w`, `orig_h`：原始高分辨率月表图上的精确切片中心与尺寸
+- `angle`, `flip_h`, `inverted`：连续旋转角（度）、水平镜像标志、极性反色标志
+- `binary_map`, `map_kind`, `scale`, `quantile`, `cx`, `cy`, `error`, `accuracy`
 
 ---
 
@@ -144,5 +148,5 @@ python match.py --all --fast
 - [x] 下载 NASA CGI Moon Kit `lroc_color_poles_8k.tif` 与高程图 `ldem_16.tif` 至 `data/moon/`
 - [x] 编写 `prepare.py`，生成降采样二值化帧至 `data/bad-apple-img/`
 - [x] 编写 `preprocess.py`，构建五级多尺度金字塔并多分位数二值化输出至 `data/moon-processed/{color,ldem}/s*/`
-- [x] 编写 `match.py`，实现 GPU 加速多尺度匹配并保存回切真实月表所需的 `matches.json` 元数据
+- [x] 编写 `match.py`，实现 GPU 两阶段多尺度匹配（支持任意角度旋转、镜像与零成本反色）并保存回切真实月表所需的 `matches.json` 元数据
 - [ ] 运行全片 6,573 帧匹配并回切真实月表图像，合成月球表面版 Bad Apple!! 视频并对齐音轨
