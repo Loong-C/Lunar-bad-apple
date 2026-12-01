@@ -17,7 +17,8 @@ Lunar-bad-apple/
     ├── bad-apple.mp4             # Bad Apple!! 原始视频 (512×384, 30 fps, 6573 帧)
     ├── bad-apple-img/            # 降采样并二值化后的逐帧 PNG (00001.png ~ 06573.png)
     ├── moon/
-    │   └── lroc_color_poles_8k.tif  # NASA CGI Moon Kit 8K 月表彩色纹理图 (8192×4096)
+    │   ├── lroc_color_poles_8k.tif  # NASA CGI Moon Kit 8K 月表彩色纹理图 (8192×4096)
+    │   └── ldem_16.tif              # NASA CGI Moon Kit LOLA 月表高程图 (5760×2880, float32 km)
     └── moon-chosen/              # [后续阶段] 存放逐帧匹配选出的最像的月球表面图像
 ```
 
@@ -32,11 +33,16 @@ Lunar-bad-apple/
    - 获取源：[Internet Archive - bad-apple-pv_202307](https://archive.org/details/bad-apple-pv_202307)（原版 512×384, 30 fps）
    - 本地路径：`data/bad-apple.mp4`
 
-2. **NASA CGI Moon Kit — 月表 8K 彩色地图**
-   - 来源：[NASA Scientific Visualization Studio (SVS #4720) — CGI Moon Kit](https://svs.gsfc.nasa.gov/4720)（基于 LRO / LROC 数据）
-   - 直接下载：`https://svs.gsfc.nasa.gov/vis/a000000/a004700/a004720/lroc_color_poles_8k.tif`
-   - 规格：8192×4096 RGB TIFF（约 48.3 MiB）
-   - 本地路径：`data/moon/lroc_color_poles_8k.tif`
+2. **NASA CGI Moon Kit — 月表 8K 彩色地图与 LOLA 高程图**
+   - 来源：[NASA Scientific Visualization Studio (SVS #4720) — CGI Moon Kit](https://svs.gsfc.nasa.gov/4720)（基于 LRO / LROC 与 LOLA 数据）
+   - 彩色纹理图：
+     - 直接下载：`https://svs.gsfc.nasa.gov/vis/a000000/a004700/a004720/lroc_color_poles_8k.tif`
+     - 规格：8192×4096 RGB TIFF（约 48.3 MiB）
+     - 本地路径：`data/moon/lroc_color_poles_8k.tif`
+   - 高程 / 位移图（Displacement Map）：
+     - 直接下载：`https://svs.gsfc.nasa.gov/vis/a000000/a004700/a004720/ldem_16.tif`
+     - 规格：5760×2880（16 px/deg），32-bit float TIFF（约 63.3 MiB），像素值直接表示相对于 1737.4 km 参考球面的高程（单位：km，范围约 -8.98 km ~ +10.69 km）
+     - 本地路径：`data/moon/ldem_16.tif`（若软件不支持浮点 TIFF，也可从同页下载 16-bit 无符号整型版本 `ldem_16_uint.tif`）
 
 ---
 
@@ -91,7 +97,7 @@ python prepare.py --fps 15
 ## 项目进度
 
 - [x] 下载 Bad Apple!! 原始视频至 `data/`
-- [x] 下载 NASA CGI Moon Kit `lroc_color_poles_8k.tif` 至 `data/moon/`
+- [x] 下载 NASA CGI Moon Kit `lroc_color_poles_8k.tif` 与高程图 `ldem_16.tif` 至 `data/moon/`
 - [x] 编写 `prepare.py`，生成降采样二值化帧至 `data/bad-apple-img/`
 - [ ] 从月球表面地图中逐帧检索最相似区域并输出至 `data/moon-chosen/`
 - [ ] 合成月球表面版 Bad Apple!! 视频并对齐音轨
